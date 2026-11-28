@@ -1,0 +1,167 @@
+"""Анализ доступных форматов видео и выбор лучшего качества.
+
+Логика перенесена из старого ``youtube.py``:
+  * приоритетный список format_id (148 → 160) для YouTube;
+  * отдельные video-only и audio-only потоки + готовые комбинированные;
+  * fallback-списки, если выбранный формат внезапно недоступен.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+# Порядок «от лучшего к худшему» — как в исходном скрипте.
+VIDEO_FORMAT_PRIORITY = [
+    "401", "400", "337", "315", "313", "308", "303", "299", "248", "137",
+    "136", "247", "135", "244", "134", "243", "133", "242", "160", "278",
+]
+AUDIO_FORMAT_PRIORITY = ["774", "258", "256", "140", "139", "251", "250", "249"]
+
+# Запасные варианты, если основной формат не скачивается.
+FALLBACK_VIDEO = ["303", "299", "248", "247", "136", "135", "134", "133"]
+FALLBACK_AUDIO = ["251", "250", "249", "140", "139"]
+
+
+@dataclass
+class VideoFormat:
+    format_id: str
+    height: int = 0
+    fps: float = 0
+    ext: str = ""
+    filesize: int = 0
+    codec: str = ""
+
+    @property
+    def label(self) -> str:
+        fps = f"{int(self.fps)}fps " if self.fps and self.fps > 30 else ""
+        return f"{self.height}p {fps}({self.ext})".replace("  ", " ")
+
+
+@dataclass
+class AudioFormat:
+    format_id: str
+    abr: float = 0
+    ext: str = ""
+    filesize: int = 0
+    codec: str = ""
+
+    @property
+    def label(self) -> str:
+        return f"{int(self.abr) if self.abr else '?'} kbps ({self.ext})"
+
+
+@dataclass
+class VideoInfo:
+    url: str
+    video_id: str = ""
+    title: str = ""
+    uploader: str = ""
+    duration: int = 0
+    video_formats: list[VideoFormat] = field(default_factory=list)
+    audio_formats: list[AudioFormat] = field(default_factory=list)
+    combined_formats: list[VideoFormat] = field(default_factory=list)
+    error: str = ""
+
+    @property
+    def best_video(self) -> VideoFormat | None:
+        return self.video_formats[0] if self.video_formats else None
+
+    @property
+    def best_audio(self) -> AudioFormat | None:
+        return self.audio_formats[0] if self.audio_formats else None
+
+    @property
+    def ok(self) -> bool:
+        return bool(self.video_formats or self.combined_formats) and not self.error
+
+
+def _size(fmt: dict) -> int:
+    return int(fmt.get("filesize") or fmt.get("filesize_approx") or 0)
+
+
+def analyze(info: dict, url: str = "") -> VideoInfo:
+    """Превращает info-dict yt-dlp в структурированный результат анализа."""
+    result = VideoInfo(
+        url=url or info.get("webpage_url", ""),
+        video_id=str(info.get("id") or ""),
+        title=str(info.get("title") or "Без названия"),
+        uploader=str(info.get("uploader") or info.get("channel") or ""),
+        duration=int(info.get("duration") or 0),
+    )
+
+    videos: list[tuple[int, VideoFormat]] = []
+    audios: list[tuple[int, AudioFormat]] = []
+    combined: list[VideoFormat] = []
+
+    for fmt in info.get("formats") or []:
+        fid = str(fmt.get("format_id") or "")
+        vcodec = fmt.get("vcodec") or "none"
+        acodec = fmt.get("acodec") or "none"
+        has_video = vcodec != "none"
+        has_audio = acodec != "none"
+        height = int(fmt.get("height") or 0)
+
+        if fmt.get("ext") in ("mhtml", "none") or not (has_video or has_audio):
+            continue
+
+        if has_video and not has_audio and height:
+            # storyboard-превью тоже являются видео без звука — они не нужны
+            if fid == "sb0" or (fmt.get("rows") and fmt.get("columns")):
+                continue
+            prio = VIDEO_FORMAT_PRIORITY.index(fid) if fid in VIDEO_FORMAT_PRIORITY else 999
+            videos.append((prio, VideoFormat(
+                format_id=fid,
+                height=height,
+                fps=float(fmt.get("fps") or 0),
+                ext=fmt.get("ext") or "",
+                filesize=_size(fmt),
+                codec=str(vcodec),
+            )))
+        elif has_audio and not has_video:
+            abr = float(fmt.get("abr") or fmt.get("tbr") or 0)
+            if not abr:
+                continue
+            prio = AUDIO_FORMAT_PRIORITY.index(fid) if fid in AUDIO_FORMAT_PRIORITY else 999
+            audios.append((prio, AudioFormat(
+                format_id=fid,
+                abr=abr,
+                ext=fmt.get("ext") or "",
+                filesize=_size(fmt),
+                codec=str(acodec),
+            )))
+        elif has_video and has_audio and height >= 360:
+            combined.append(VideoFormat(
+                format_id=fid,
+                height=height,
+                fps=float(fmt.get("fps") or 0),
+                ext=fmt.get("ext") or "",
+                filesize=_size(fmt),
+                codec=str(vcodec),
+            ))
+
+    videos.sort(key=lambda t: (t[0], -t[1].height))
+    audios.sort(key=lambda t: (t[0], -t[1].abr))
+    combined.sort(key=lambda f: (-f.height, -f.fps))
+
+    # Без дублей высоты: достаточно лучшего варианта на каждое разрешение.
+    seen_heights: set[int] = set()
+    for _, vf in videos:
+        if vf.height in seen_heights:
+            continue
+        seen_heights.add(vf.height)
+        result.video_formats.append(vf)
+
+    seen_audio: set[str] = set()
+    for _, af in audios:
+        if af.format_id in seen_audio:
+            continue
+        seen_audio.add(af.format_id)
+        result.audio_formats.append(af)
+
+    result.video_formats = result.video_formats[:6]
+    result.audio_formats = result.audio_formats[:3]
+    result.combined_formats = combined[:3]
+
+    if not result.video_formats and not combined and not result.audio_formats:
+        result.error = "Не удалось найти доступные форматы (возможно, требуется авторизация)"
+    return result

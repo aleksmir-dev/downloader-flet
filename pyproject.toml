@@ -1,0 +1,27 @@
+[project]
+name = "youtube-downloader"
+version = "1.0.0"
+description = "Загрузчик видео с YouTube (yt-dlp + ffmpeg) на Flet"
+requires-python = ">=3.10"
+dependencies = [
+    "flet==1.1.4",
+]
+
+[tool.flet]
+org = "com.aleks"
+product = "YouTube Downloader"
+company = "Aleks"
+copyright = "Copyright (c) 2026 Aleks"
+# Папка assets (ffmpeg.exe, ffprobe.exe, ytdlp/yt-dlp.exe) попадает в сборку.
+# Сам бинарник yt-dlp обновляется из приложения кнопкой «Обновить yt-dlp».
+
+[tool.flet.app]
+path = "."
+
+[tool.flet.windows]
+# Имя exe-файла
+exe_name = "youtube-downloader"
+
+[tool.flet.build]
+# Не компилировать .py в .pyc — проще разбираться с ошибками на месте
+compile_app_packages = false

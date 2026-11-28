@@ -1,0 +1,388 @@
+"""Выполнение задач скачивания: скачивание, fallback, склейка ffmpeg.
+
+Алгоритм повторяет ``youtube.py``:
+  1. выбираем лучшее видео и аудио;
+  2. качаем их отдельно (с запасными format_id при ошибке);
+  3. склеиваем в mp4 (``-c:v copy -c:a aac -map 0:v:0 -map 1:a:0 -shortest``);
+  4. если аудио не нашлось, проверяем ffprobe: есть ли звук в видео;
+  5. временную папку удаляем, а при неудаче — оставляем для ручного разбора.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+from . import media, paths, ytdlp_runner as ytdlp
+from .ytdlp_runner import DownloadProgress, human_size
+
+ProgressCb = Callable[[DownloadProgress], None]
+LogCb = Callable[[str], None]
+StageCb = Callable[[str], None]
+
+
+class Cancelled(RuntimeError):
+    pass
+
+
+@dataclass
+class JobResult:
+    ok: bool
+    url: str
+    title: str = ""
+    output: Path | None = None
+    error: str = ""
+    skipped: bool = False
+
+
+# --------------------------------------------------------------------------- #
+#  Утилиты
+# --------------------------------------------------------------------------- #
+def safe_filename(name: str) -> str:
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name or "video")
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    return name[:150] or "video"
+
+
+def has_audio_stream(path: Path) -> bool:
+    ffprobe = paths.find_ffprobe()
+    if not ffprobe:
+        return False
+    try:
+        res = subprocess.run(
+            [
+                str(ffprobe), "-v", "error",
+                "-select_streams", "a", "-show_entries", "stream=codec_type",
+                "-of", "csv=p=0", str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            startupinfo=ytdlp._no_window(),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return "audio" in (res.stdout or "").lower()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def remux_to_mp4(src: Path, output: Path) -> bool:
+    """Перепаковка контейнера в mp4 без перекодирования (``-c copy``)."""
+    ffmpeg = paths.find_ffmpeg()
+    if not ffmpeg or not src.is_file():
+        return False
+    output.parent.mkdir(parents=True, exist_ok=True)
+    res = subprocess.run(
+        [str(ffmpeg), "-hide_banner", "-loglevel", "error",
+         "-i", str(src), "-c", "copy", "-y", str(output)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        startupinfo=ytdlp._no_window(),
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    return res.returncode == 0 and output.exists()
+
+
+def merge_with_ffmpeg(video: Path, audio: Path, output: Path, log: LogCb | None = None) -> tuple[bool, str]:
+    ffmpeg = paths.find_ffmpeg()
+    if not ffmpeg:
+        return False, "ffmpeg.exe не найден"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        str(ffmpeg),
+        "-hide_banner", "-loglevel", "error",
+        "-i", str(video),
+        "-i", str(audio),
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-map", "0:v:0",
+        "-map", "1:a:0",
+        "-shortest",
+        "-y",
+        str(output),
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            startupinfo=ytdlp._no_window(),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception as e:  # noqa: BLE001
+        return False, f"не удалось запустить ffmpeg: {e}"
+    if res.returncode != 0 or not output.exists():
+        tail = (res.stderr or "").strip().splitlines()
+        return False, (tail[-1] if tail else "ошибка ffmpeg")
+    if log:
+        log(f"Склейка завершена: {output.name} ({human_size(output.stat().st_size)})")
+    return True, ""
+
+
+# --------------------------------------------------------------------------- #
+#  Одна задача
+# --------------------------------------------------------------------------- #
+class Downloader:
+    """Скачивает один URL с выбором форматов и склейкой."""
+
+    def __init__(
+        self,
+        out_dir: Path,
+        cookies: Path | None = None,
+        preferred_quality: str = "best",   # "best" | "1080" | "720" | "480" | "360"
+        on_log: LogCb | None = None,
+        on_stage: StageCb | None = None,
+        on_progress: ProgressCb | None = None,
+        archive: Path | None = None,
+    ) -> None:
+        self.out_dir = out_dir
+        self.cookies = cookies
+        self.preferred_quality = preferred_quality
+        self.on_log = on_log or (lambda _m: None)
+        self.on_stage = on_stage or (lambda _s: None)
+        self.on_progress = on_progress
+        self.archive = archive
+        self.runner = ytdlp.YtdlpRunner(cookies=cookies, archive=archive)
+
+    # ------------------------------------------------------------------ #
+    def cancel(self) -> None:
+        self.runner.cancel()
+
+    # ------------------------------------------------------------------ #
+    def _pick_formats(self, vi: media.VideoInfo) -> tuple[str | None, str | None, str]:
+        """Возвращает (video_id, audio_id, описание выбора)."""
+        videos = vi.video_formats
+        if self.preferred_quality != "best":
+            limit = int(self.preferred_quality)
+            videos = [f for f in videos if f.height <= limit] or videos
+
+        video = videos[0] if videos else None
+        audio = vi.best_audio
+
+        if video and audio:
+            return video.format_id, audio.format_id, f"{video.label} + {audio.label}"
+        if video and not audio and vi.combined_formats:
+            return video.format_id, None, video.label
+        if not video and vi.combined_formats:
+            best = vi.combined_formats[0]
+            return best.format_id, None, best.label
+        return None, None, ""
+
+    # ------------------------------------------------------------------ #
+    def _download_stream(
+        self,
+        url: str,
+        fmt: str,
+        kind: str,
+        preferred_id: str,
+        fallback_ids: list[str],
+        title: str,
+    ) -> tuple[bool, str, str]:
+        """Качает один поток (video/audio), при ошибке пробует запасные форматы.
+
+        Возвращает (успех, использованный format_id, путь к файлу).
+        """
+        template = f"{kind}__{safe_filename(title)}.%(ext)s"
+        candidates = [preferred_id] + [f for f in fallback_ids if f != preferred_id]
+        last_error = ""
+
+        for fid in candidates:
+            self.on_stage(f"{'Видео' if kind == 'video' else 'Аудио'}: формат {fid}")
+            result = self.runner.download(
+                url,
+                self.out_dir,
+                format_selector=fid,
+                out_template=template,
+                on_progress=self.on_progress,
+                on_log=self.on_log,
+            )
+            if result.ok and result.files:
+                path = Path(result.files[-1])
+                if path.is_file():
+                    return True, fid, str(path)
+            last_error = result.error
+
+        return False, "", last_error
+
+    # ------------------------------------------------------------------ #
+    def run(self, url: str) -> JobResult:
+        try:
+            return self._run(url)
+        except Cancelled:
+            return JobResult(False, url, error="Отменено пользователем")
+        except Exception as e:  # noqa: BLE001
+            return JobResult(False, url, error=str(e))
+
+    # ------------------------------------------------------------------ #
+    def _run(self, url: str) -> JobResult:
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.on_stage("Анализ…")
+        self.on_log(f"— {url}")
+
+        info = self.runner.info(url)
+        vi = media.analyze(info, url)
+        title = vi.title
+        self.on_log(f"Название: {title}")
+        if not vi.ok:
+            return JobResult(False, url, title=title, error=vi.error or "нет доступных форматов")
+
+        video_id, audio_id, desc = self._pick_formats(vi)
+        if not video_id:
+            return JobResult(False, url, title=title, error="не найден подходящий формат")
+        self.on_log(f"Выбрано: {desc}")
+
+        # 1) Быстрый путь: видео+аудио одним вызовом yt-dlp (он сам склеит).
+        if video_id and audio_id:
+            self.on_stage(f"Скачивание {desc}")
+            selector = f"{video_id}+{audio_id}"
+            result = self.runner.download(
+                url,
+                self.out_dir,
+                format_selector=selector,
+                out_template="%(title)s.%(ext)s",
+                on_progress=self.on_progress,
+                on_log=self.on_log,
+            )
+            if result.ok and result.files:
+                last = Path(result.files[-1])
+                if last.suffix.lower() != ".mp4":
+                    last = self._to_mp4(last)
+                return JobResult(True, url, title=title, output=last)
+            self.on_log(f"Прямая склейка не удалась ({result.error}), пробую вручную…")
+
+        # 2) Ручной путь: качаем потоки отдельно и склеиваем ffmpeg.
+        temp = self.out_dir / "temp"
+        temp.mkdir(exist_ok=True)
+        self._temp = temp
+
+        video_fmt = video_id
+        audio_fmt = audio_id
+
+        ok_v, used_v, video_path = self._download_stream(
+            url, video_fmt, "video", video_fmt, media.FALLBACK_VIDEO, title
+        ) if video_fmt else (False, "", "")
+        if not ok_v:
+            return JobResult(False, url, title=title, error="не удалось скачать видео")
+
+        ok_a, used_a, audio_path = (False, "", "")
+        if audio_fmt:
+            ok_a, used_a, audio_path = self._download_stream(
+                url, audio_fmt, "audio", audio_fmt, media.FALLBACK_AUDIO, title
+            )
+
+        output = self.out_dir / f"{safe_filename(title)}.mp4"
+
+        if ok_a and audio_path:
+            self.on_stage("Склейка видео и аудио")
+            merged, err = merge_with_ffmpeg(Path(video_path), Path(audio_path), output, self.on_log)
+            if merged:
+                self._cleanup_temp()
+                return JobResult(True, url, title=title, output=output)
+            self.on_log(f"Ошибка склейки: {err}")
+            return JobResult(False, url, title=title, error=f"ошибка склейки: {err}")
+
+        # Аудио нет — проверяем, есть ли звук в самом видео.
+        if has_audio_stream(Path(video_path)):
+            src = Path(video_path)
+            try:
+                if src.suffix.lower() == ".mp4":
+                    shutil.move(str(src), str(output))
+                elif not remux_to_mp4(src, output):
+                    return JobResult(False, url, title=title, error="не удалось конвертировать в mp4")
+            except OSError as e:
+                return JobResult(False, url, title=title, error=f"не удалось сохранить: {e}")
+            self._cleanup_temp()
+            return JobResult(True, url, title=title, output=output)
+
+        return JobResult(
+            False, url, title=title,
+            error="видео без звука и аудиодорожка не найдена",
+        )
+
+    # ------------------------------------------------------------------ #
+    def _to_mp4(self, path: Path) -> Path:
+        """Переименовывает/перепаковывает контейнер в .mp4 без перекодирования."""
+        if path.suffix.lower() == ".mp4" or not path.exists():
+            return path
+        target = path.with_suffix(".mp4")
+        if remux_to_mp4(path, target):
+            path.unlink(missing_ok=True)
+            return target
+        return path
+
+    # ------------------------------------------------------------------ #
+    def _cleanup_temp(self) -> None:
+        temp = getattr(self, "_temp", None)
+        if not temp or not temp.exists():
+            return
+        try:
+            for item in temp.iterdir():
+                if item.is_file():
+                    item.unlink()
+            temp.rmdir()
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------------- #
+#  Разбор «temp» после сбоя (портировано из find_video_audio_files/process_temp_folder)
+# --------------------------------------------------------------------------- #
+VIDEO_EXT = {".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv", ".ts"}
+AUDIO_EXT = {".m4a", ".mp3", ".aac", ".opus", ".wav", ".ogg"}
+
+
+def collect_temp_files(base_dir: Path) -> list[Path]:
+    """Все необработанные папки temp с файлами внутри."""
+    found: list[Path] = []
+    if not base_dir.exists():
+        return found
+    for root, dirs, _files in os.walk(base_dir):
+        if "temp" in dirs:
+            temp = Path(root) / "temp"
+            if any(p.is_file() for p in temp.iterdir()):
+                found.append(temp)
+    return found
+
+
+def recover_temp_dir(temp_dir: Path, log: LogCb | None = None) -> JobResult:
+    """Пытается склеить оставшиеся после сбоя файлы в готовый mp4."""
+    log = log or (lambda _m: None)
+    target_dir = temp_dir.parent
+    video: Path | None = None
+    audio: Path | None = None
+
+    files = [p for p in temp_dir.iterdir() if p.is_file() and not p.name.endswith(".part")]
+    for path in files:
+        low = path.name.lower()
+        ext = path.suffix.lower()
+        if "audio" in low or ext in AUDIO_EXT:
+            audio = path
+        elif "video" in low or ext in VIDEO_EXT:
+            video = path
+    if not video:
+        log(f"В {temp_dir} не найден видеофайл")
+        return JobResult(False, str(temp_dir), error="видео не найден")
+
+    name = re.sub(r"^(video|audio)__", "", video.stem)
+    output = target_dir / f"{safe_filename(name)}.mp4"
+
+    if audio and merge_with_ffmpeg(video, audio, output, log)[0]:
+        for item in files:
+            item.unlink(missing_ok=True)
+        temp_dir.rmdir()
+        return JobResult(True, str(temp_dir), output=output)
+
+    if has_audio_stream(video) and remux_to_mp4(video, output):
+        for item in files:
+            item.unlink(missing_ok=True)
+        temp_dir.rmdir()
+        return JobResult(True, str(temp_dir), output=output)
+
+    log(f"Не удалось обработать {temp_dir} автоматически — файлы оставлены")
+    return JobResult(False, str(temp_dir), error="не удалось обработать temp")

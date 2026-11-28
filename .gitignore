@@ -1,0 +1,26 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Flet
+.flet/
+.flet_cache/
+
+# Сборка
+build/
+dist/
+windows/
+
+# IDE / ОС
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+# Пользовательские данные рядом с проектом
+*.part
+failed_urls.txt
+downloaded.txt

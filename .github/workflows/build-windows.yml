@@ -1,0 +1,109 @@
+name: Build Windows portable
+
+# Запуск вручную (Actions -> Build Windows portable -> Run workflow)
+# или при создании тега вида v1.0.0
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Версия сборки (для имени архива)"
+        required: false
+        default: "dev"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    env:
+      PYTHON_VERSION: "3.12"
+      FLET_VERSION: "1.1.4"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Show build toolchain
+        shell: pwsh
+        run: |
+          python --version
+          git --version
+          # VS Build Tools (Desktop C++) уже предустановлены на windows-latest
+          & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" `
+            -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
+
+      # flet build ставит Flutter в %USERPROFILE%\flutter\<version>
+      - name: Cache Flutter SDK
+        uses: actions/cache@v4
+        with:
+          path: ~/flutter
+          key: flutter-sdk-${{ runner.os }}-v1
+
+      # шаблоны приложений Flet кэшируются в FLET_CACHE_DIR (по умолчанию ~/.flet/cache)
+      - name: Cache Flet templates
+        uses: actions/cache@v4
+        with:
+          path: ~/.flet/cache
+          key: flet-templates-${{ runner.os }}-${{ env.FLET_VERSION }}
+
+      - name: Install Python deps
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "flet==$env:FLET_VERSION"
+
+      - name: Build (flet build windows)
+        shell: pwsh
+        env:
+          FLET_CACHE_DIR: ${{ github.workspace }}\.flet_cache
+        run: |
+          python -m flet build windows --verbose --yes `
+            --project "youtube-downloader"
+
+      - name: Prepare portable package
+        shell: pwsh
+        run: |
+          $src = "build\windows\x64\runner\Release"
+          if (-not (Test-Path "$src\youtube-downloader.exe")) {
+            # на случай смены структуры каталогов в другой версии flet
+            $exe = Get-ChildItem -Path build -Recurse -Filter "youtube-downloader.exe" -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if (-not $exe) { throw "youtube-downloader.exe не найден в build/" }
+            $src = $exe.DirectoryName
+            Write-Host "EXE найден в: $src"
+          }
+          $out = "dist\YouTubeDownloader-portable"
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          Copy-Item -Path "$src\*" -Destination $out -Recurse -Force
+          Write-Host "Содержимое портативного пакета:"
+          Get-ChildItem $out | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Create zip
+        shell: pwsh
+        run: |
+          $ver = "${{ github.event.inputs.version || github.ref_name }}"
+          $zip = "dist\YouTubeDownloader-portable-$ver.zip"
+          Compress-Archive -Path "dist\YouTubeDownloader-portable\*" `
+            -DestinationPath $zip -CompressionLevel Optimal
+          $size = (Get-Item $zip).Length / 1MB
+          Write-Host ("Архив: {0} ({1:N1} МБ)" -f $zip, $size)
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YouTubeDownloader-portable-${{ github.event.inputs.version || github.ref_name }}
+          path: dist/*.zip
+          retention-days: 90
