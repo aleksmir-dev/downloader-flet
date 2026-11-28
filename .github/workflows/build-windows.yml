@@ -70,11 +70,9 @@ jobs:
         env:
           FLET_CACHE_DIR: ${{ github.workspace }}\.flet_cache
         run: |
-          # у пакета flet нет модуля __main__ (`python -m flet` не работает),
-          # а консольный скрипт flet.exe лежит в Scripts текущего Python
-          $fletExe = Join-Path (Split-Path (Get-Command python).Source) "flet.exe"
-          if (-not (Test-Path $fletExe)) { throw "flet.exe не найден: $fletExe" }
-          & $fletExe build windows --verbose --yes `
+          # Точка входа консольного скрипта flet — flet.cli:main.
+          # (python -m flet не работает: у пакета нет __main__)
+          python -c "from flet.cli import main; main()" build windows --verbose --yes `
             --project "youtube-downloader"
 
       - name: Prepare portable package
