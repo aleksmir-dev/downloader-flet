@@ -69,10 +69,14 @@ jobs:
         shell: pwsh
         env:
           FLET_CACHE_DIR: ${{ github.workspace }}\.flet_cache
+          # rich-вывод падает на cp1252 при выводе символов вроде "√"
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
         run: |
           # Точка входа консольного скрипта flet — flet.cli:main.
           # (python -m flet не работает: у пакета нет __main__)
           python -c "from flet.cli import main; main()" build windows --verbose --yes `
+            --no-rich-output `
             --project "youtube-downloader"
 
       - name: Prepare portable package
