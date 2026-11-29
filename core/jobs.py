@@ -96,6 +96,17 @@ class JobResult:
 # --------------------------------------------------------------------------- #
 #  Утилиты
 # --------------------------------------------------------------------------- #
+_YT_ID_RE = re.compile(
+    r"(?:youtu\.be/|youtube\.com/(?:watch\?v=|shorts/|embed/|live/))([\w-]{11})"
+)
+
+
+def _youtube_id(url: str) -> str:
+    """Достаёт 11-символьный id видео из ссылки YouTube ('' если не YouTube)."""
+    m = _YT_ID_RE.search(url or "")
+    return m.group(1) if m else ""
+
+
 def safe_filename(name: str) -> str:
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name or "video")
     name = re.sub(r"\s+", " ", name).strip(" .")
@@ -281,6 +292,14 @@ class Downloader:
         self.on_stage("Анализ…")
         self.on_log(f"— {url}")
 
+        # Уже скачано? Проверяем ДО анализа и любых запросов: иначе при
+        # сбое прямой склейки код уходил в ручной путь и качал заново.
+        video_key = _youtube_id(url)
+        if video_key and self._in_archive(video_key):
+            self.on_log("Видео уже скачано ранее — пропускаю")
+            existing = self._find_existing_by_id(video_key)
+            return JobResult(True, url, output=existing, skipped=True)
+
         info = self.runner.info(url)
         vi = media.analyze(info, url)
         title = vi.title
@@ -370,6 +389,29 @@ class Downloader:
         )
 
     # ------------------------------------------------------------------ #
+    def _in_archive(self, video_id: str) -> bool:
+        """Есть ли видео в --download-archive (строки вида 'youtube <id>')."""
+        if not self.archive:
+            return False
+        try:
+            text = Path(self.archive).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        return any(
+            line.strip().endswith(video_id)
+            for line in text.splitlines() if line.strip()
+        )
+
+    def _find_existing_by_id(self, video_id: str) -> Path | None:
+        """Ищет в папке загрузки файл, в имени которого есть id видео."""
+        try:
+            for cand in self.out_dir.iterdir():
+                if cand.is_file() and video_id in cand.name:
+                    return cand
+        except OSError:
+            pass
+        return None
+
     def _find_existing(self, title: str) -> Path | None:
         """Ищет уже скачанный файл видео в папке загрузки (по названию)."""
         name = safe_filename(title)
