@@ -116,9 +116,9 @@ _RULES: list[tuple[ErrorKind, tuple[str, ...]]] = [
 _MESSAGES: dict[ErrorKind, tuple[str, str, bool]] = {
     ErrorKind.NEED_LOGIN: (
         "Требуется вход в YouTube",
-        "Откройте браузер, войдите в YouTube (один раз достаточно) "
-        "и нажмите «Выполнить вход в YouTube».",
-        False,  # другой браузер не поможет — нужен именно вход
+        "Откройте браузер, войдите в YouTube (один раз достаточно).",
+        # Другой браузер может иметь рабочий вход — пробуем его.
+        True,
     ),
     ErrorKind.NO_COOKIES: (
         "Cookie не найдены в браузере",
@@ -166,7 +166,9 @@ _MESSAGES: dict[ErrorKind, tuple[str, str, bool]] = {
     ErrorKind.UNKNOWN: (
         "Ошибка",
         "",
-        True,
+        # Непонятную ошибку НЕ повторяем другим браузером: это почти всегда
+        # не проблема cookie, а перебор всех браузеров только путает.
+        False,
     ),
 }
 
