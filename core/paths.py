@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -94,15 +95,51 @@ def reset_ytdlp_override() -> None:
 
 
 def find_ytdlp() -> Path | None:
-    """yt-dlp.exe: сначала обновлённая копия в data_dir, затем в assets, затем PATH."""
-    return _find_tool(
-        "yt-dlp",
-        [
-            data_dir() / "yt-dlp",
-            assets_dir() / "ytdlp",
-            PROJECT_DIR,
-        ],
-    )
+    """yt-dlp.exe: сначала обновлённая копия в data_dir, затем в assets, затем PATH.
+
+    Битые/заглушечные файлы (не отвечают на --version) пропускаются —
+    иначе приложение «молча не работает» после установки на чистой машине.
+    """
+    candidates = [
+        data_dir() / "yt-dlp",
+        assets_dir() / "ytdlp",
+        PROJECT_DIR,
+    ]
+    exe_name = "yt-dlp.exe" if sys.platform == "win32" else "yt-dlp"
+    for d in candidates:
+        for cand in (d / exe_name, d / "yt-dlp"):
+            if cand.is_file() and _ytdlp_works(cand):
+                return cand
+    # Ни один локальный не работает — посмотрим в PATH
+    found = shutil.which("yt-dlp")
+    if found and _ytdlp_works(Path(found)):
+        return Path(found)
+    # Совсем ничего рабочего: вернём первый найденный, чтобы UI сказал
+    # «нажми Обновить yt-dlp»
+    return _find_tool("yt-dlp", candidates)
+
+
+_YTDLP_OK_CACHE: dict[str, bool] = {}
+
+
+def _ytdlp_works(exe: Path) -> bool:
+    """Проверяет, что бинарник запускается и печатает версию."""
+    key = str(exe)
+    if key in _YTDLP_OK_CACHE:
+        return _YTDLP_OK_CACHE[key]
+    ok = False
+    try:
+        res = subprocess.run(
+            [str(exe), "--version"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        ok = res.returncode == 0 and bool((res.stdout or "").strip())
+    except Exception:  # noqa: BLE001
+        ok = False
+    _YTDLP_OK_CACHE[key] = ok
+    return ok
 
 
 def ytdlp_update_target() -> Path:

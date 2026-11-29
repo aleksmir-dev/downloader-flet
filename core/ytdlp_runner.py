@@ -220,7 +220,13 @@ class YtdlpRunner:
     def available(self) -> bool:
         return self.exe is not None and Path(self.exe).is_file()
 
-    def base_args(self) -> list[str]:
+    def base_args(self, archive: bool = False) -> list[str]:
+        """Общие аргументы yt-dlp.
+
+        ``archive=False`` — для анализа информации (--dump-single-json):
+        с --download-archive yt-dlp может ничего не вывести для уже
+        скачанного видео, и разбор падает.
+        """
         args = [
             str(self.exe),
             "--newline",
@@ -236,7 +242,7 @@ class YtdlpRunner:
             args += ["--ffmpeg-location", str(self.ffmpeg)]
         if self.browser:
             args += ["--cookies-from-browser", self.browser]
-        if self.archive:
+        if archive and self.archive:
             args += ["--download-archive", str(self.archive)]
         return args
 
@@ -253,11 +259,24 @@ class YtdlpRunner:
         """json-информация о видео без скачивания."""
         if not self.available():
             raise RuntimeError("yt-dlp не найден")
-        args = self.base_args() + ["--no-progress", "--dump-single-json", url]
+        args = self.base_args(archive=False) + ["--no-progress", "--dump-single-json", url]
         res = run_capture(args, timeout=timeout)
         if res.returncode != 0:
             raise RuntimeError(_clean_error(res.stderr or res.stdout))
-        return json.loads(res.stdout)
+
+        out = (res.stdout or "").strip()
+        if not out:
+            # yt-dlp вернул успех, но ничего не вывел (бывает при сбоях cookie)
+            detail = _clean_error(res.stderr or "")
+            raise RuntimeError(detail if detail and detail != "неизвестная ошибка"
+                               else "yt-dlp вернул пустой ответ")
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"некорректный ответ yt-dlp: {exc}") from exc
+        if not isinstance(data, dict):
+            raise RuntimeError("yt-dlp вернул неожиданный ответ")
+        return data
 
     # ------------------------------------------------------------------ #
     def check_auth(self, url: str = TEST_URL, timeout: int = 90) -> "AuthCheck":
@@ -297,7 +316,7 @@ class YtdlpRunner:
         out_dir.mkdir(parents=True, exist_ok=True)
         out_tmpl = out_template or "%(title)s.%(ext)s"
 
-        args = self.base_args()
+        args = self.base_args(archive=True)
         args += ["-o", str(out_dir / out_tmpl), "--no-simulate"]
         if format_selector:
             args += ["-f", format_selector]

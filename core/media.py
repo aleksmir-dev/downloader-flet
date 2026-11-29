@@ -81,6 +81,8 @@ def _size(fmt: dict) -> int:
 
 def analyze(info: dict, url: str = "") -> VideoInfo:
     """Превращает info-dict yt-dlp в структурированный результат анализа."""
+    if not isinstance(info, dict):
+        return VideoInfo(url=url, error="yt-dlp не вернул данные о видео")
     result = VideoInfo(
         url=url or info.get("webpage_url", ""),
         video_id=str(info.get("id") or ""),

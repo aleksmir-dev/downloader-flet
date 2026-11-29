@@ -806,11 +806,6 @@ class App:
     def refresh_tools(self) -> None:
         """Показывает наличие инструментов, затем (в фоне) их версии."""
         exe = paths.find_ytdlp()
-        if exe is None:
-            # обновлённая копия могла быть повреждена/удалена антивирусом —
-            # убираем её и пробуем встроенный yt-dlp
-            paths.reset_ytdlp_override()
-            exe = paths.find_ytdlp()
         ff = paths.find_ffmpeg()
         fp = paths.find_ffprobe()
         self.tools_text.value = (
@@ -822,7 +817,17 @@ class App:
 
         def work():
             version = ytdlp_runner.ytdlp_version(timeout=15) if exe else ""
-            self.post(self._apply_tools_version, version, bool(exe and ff))
+            if not version:
+                # рабочего yt-dlp нет (после установки встроенный может быть
+                # битым) — скачиваем свежий автоматически
+                self.log("yt-dlp не работает — скачиваю свежую версию…", "warn")
+                ok, message = ytdlp_runner.update_ytdlp(lambda m: self.log(m))
+                if ok:
+                    self.log(message, "ok")
+                    version = ytdlp_runner.ytdlp_version(timeout=15)
+                else:
+                    self.log(message, "error")
+            self.post(self._apply_tools_version, version, bool(version and ff))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -910,9 +915,12 @@ class App:
         if not pending:
             self.log("Сначала добавь ссылки в список", "warn")
             return
-        if not paths.find_ytdlp():
-            self.log("yt-dlp не найден — нажми «Обновить yt-dlp»", "error")
-            return
+        if not paths.find_ytdlp() or not ytdlp_runner.ytdlp_version(timeout=15):
+            self.log("yt-dlp не работает. Скачиваю свежую версию…", "warn")
+            ok, message = ytdlp_runner.update_ytdlp(lambda m: self.log(m))
+            self.log(message, "ok" if ok else "error")
+            if not ok:
+                return
 
         out_dir = Path(self.dir_field.value or paths.default_downloads_dir())
 
