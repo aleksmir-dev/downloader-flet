@@ -2,7 +2,7 @@
 
 Структура окна:
   ┌ Панель инструментов ──────────────────────────────────────────────┐
-  │ папка загрузки · качество · cookies · архив · обновить yt-dlp      │
+  │ папка загрузки · качество · вход в YouTube · архив · обновить yt-dlp│
   ├ Ссылки ───────────────────────────────────────────────────────────┤
   │ многострочное поле + «Добавить в список» / «Импорт из файла»       │
   ├ Очередь ──────────────────────────────────────────────────────────┤
@@ -14,7 +14,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+import sys
 import threading
 import time
 import webbrowser
@@ -22,7 +24,7 @@ from pathlib import Path
 
 import flet as ft
 
-from core import jobs, paths, ytdlp_runner
+from core import browsers, errors, jobs, paths, state, ytdlp_runner
 
 APP_TITLE = "YouTube Downloader"
 QUALITY_CHOICES = {
@@ -34,6 +36,38 @@ QUALITY_CHOICES = {
 }
 
 URL_RE = re.compile(r"https?://\S+")
+
+# Сколько строк журнала хранить для копирования в буфер.
+LOG_MAX_LINES = 5000
+
+
+def _copy_via_powershell(text: str) -> bool:
+    """Запасной путь копирования: PowerShell Set-Clipboard (Windows)."""
+    import subprocess
+    import tempfile
+
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False,
+                                         encoding="utf-8") as fh:
+            tmp = fh.name
+            fh.write(text)
+        # -Raw читает UTF-8; Get-Content -Encoding utf8 обязателен для кириллицы
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             f"Get-Content -LiteralPath '{tmp}' -Raw -Encoding utf8 | Set-Clipboard"],
+            capture_output=True, timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return res.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        if tmp:
+            try:
+                Path(tmp).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def parse_urls(text: str) -> list[str]:
@@ -68,36 +102,56 @@ class JobCard(ft.Container):
         self.url = url
         self.state = "pending"
         self.stage = ""                 # подпись текущего этапа («Скачивание 1080p…»)
-        self.title_text = ft.Text(url, weight=ft.FontWeight.W_500, max_lines=2,
+        # высоту строки задаём явно — иначе Flutter добавляет большие
+        # межстрочные отступы и карточка раздувается
+        self.title_text = ft.Text(url, size=13, weight=ft.FontWeight.W_500, max_lines=1,
                                   overflow=ft.TextOverflow.ELLIPSIS, selectable=True,
-                                  tooltip=url)
-        self.status_text = ft.Text("В очереди", size=12, color=ft.Colors.GREY_600)
-        self.bar = ft.ProgressBar(value=0, bar_height=6, color=ft.Colors.BLUE_400,
+                                  tooltip=url, height=18)
+        self.status_text = ft.Text("В очереди", size=12, weight=ft.FontWeight.W_500,
+                                   color=ft.Colors.GREY_600, max_lines=1,
+                                   overflow=ft.TextOverflow.ELLIPSIS, height=16)
+        self.bar = ft.ProgressBar(value=0, bar_height=5, color=ft.Colors.BLUE_400,
                                   visible=False)
         self.remove_btn = ft.IconButton(icon=ft.Icons.CLOSE, tooltip="Убрать из списка",
+                                        icon_size=18, width=32, height=32,
+                                        padding=0,
+                                        style=ft.ButtonStyle(
+                                            padding=0,
+                                            mouse_cursor=ft.MouseCursor.CLICK,
+                                        ),
                                         on_click=lambda _e: on_remove(self))
-        self.icon = ft.Icon(ft.Icons.HOURGLASS_EMPTY, size=20, color=ft.Colors.GREY_500)
+        self.icon = ft.Icon(ft.Icons.HOURGLASS_EMPTY, size=18, color=ft.Colors.GREY_500)
         self._bar_target = 0.0
 
-        self.padding = 10
-        self.border_radius = 8
+        self.padding = ft.Padding.symmetric(horizontal=10, vertical=4)
+        self.border_radius = 6
         self.bgcolor = ft.Colors.with_opacity(0.04, ft.Colors.ON_SURFACE)
         self._build_content()
 
     # ------------------------------------------------------------------ #
     def _build_content(self) -> None:
         """Собирает содержимое карточки с нуля (используется и при обновлении)."""
-        children = [self.title_text, self.status_text, self.bar]
         if self.bar.visible:
             self.bar.value = self._bar_target
+        # в одну строку: иконка + URL, ниже — статус/прогресс, всё вплотную
+        info = ft.Column(
+            [
+                self.title_text,
+                self.status_text,
+                self.bar,
+            ],
+            spacing=0,
+            tight=True,
+            expand=True,
+        )
         self.content = ft.Row(
             [
                 self.icon,
-                ft.Column(children, spacing=3, expand=True),
+                info,
                 self.remove_btn,
             ],
-            vertical_alignment=ft.CrossAxisAlignment.START,
-            spacing=10,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            spacing=8,
         )
 
     def rebuild(self) -> None:
@@ -173,128 +227,477 @@ class App:
         self._last_update = 0.0
         self._log_lock = threading.Lock()
         self._pending_log: list[str] = []
+        self._log_lines: list[str] = []   # полный текст журнала для копирования
+        self.state = state.load()          # настройки, вход и история скачиваний
 
         self._build_ui()
+        self._apply_saved_state()
+        # если папка ещё не сохранялась — фиксируем текущую, чтобы
+        # она не терялась между запусками
+        if not self.state.download_dir:
+            self._save_settings()
         self.refresh_tools()
 
     # ------------------------------------------------------------------ #
     #  UI
     # ------------------------------------------------------------------ #
+    # Единые размеры контролов: компактно, но кликабельно.
+    CTRL_H = 34          # высота кнопок и полей
+    MAIN_BTN_H = 38      # высота кнопок Старт/Стоп
+
+    def _caption(self, text: str) -> ft.Container:
+        """Заголовок секции фиксированной ширины — рядом с ним идут контролы."""
+        return ft.Container(
+            content=ft.Text(text, size=13, weight=ft.FontWeight.W_700,
+                            color=ft.Colors.ON_SURFACE_VARIANT),
+            width=104,
+            alignment=ft.Alignment.CENTER_LEFT,
+        )
+
+    def _card(self, *controls, expand: bool = False) -> ft.Container:
+        """Карточка секции без заголовка внутри (заголовок — в строке)."""
+        return ft.Container(
+            content=ft.Column(list(controls), spacing=8, tight=not expand, expand=expand),
+            padding=ft.Padding.symmetric(horizontal=14, vertical=10),
+            border_radius=10,
+            bgcolor=ft.Colors.with_opacity(0.035, ft.Colors.ON_SURFACE),
+            border=ft.Border.all(1, ft.Colors.with_opacity(0.08, ft.Colors.ON_SURFACE)),
+            expand=expand,
+        )
+
     def _build_ui(self) -> None:
         page = self.page
         page.title = APP_TITLE
-        page.theme = ft.Theme(color_scheme_seed=ft.Colors.BLUE, use_material3=True)
+        page.theme = ft.Theme(
+            color_scheme_seed=ft.Colors.BLUE,
+            use_material3=True,
+            visual_density=ft.VisualDensity.COMPACT,
+        )
         page.theme_mode = ft.ThemeMode.SYSTEM
-        page.padding = 12
+        page.padding = 0
         try:
-            page.window.width = 1100
+            page.window.width = 1120
             page.window.height = 820
-            page.window.min_width = 820
-            page.window.min_height = 600
-        except Exception:  # noqa: BLE001 - на web-таргете window может отсутствовать
+            page.window.min_width = 900
+            page.window.min_height = 640
+        except Exception:  # noqa: BLE001
             pass
 
-        # --- папка загрузки ---
+        # --- общий стиль полей ---
+        h = self.CTRL_H
+        # курсор-«рука» на всех кнопках (иначе Flutter показывает стрелку)
+        self._btn_style = ft.ButtonStyle(mouse_cursor=ft.MouseCursor.CLICK)
+        field_style = dict(
+            height=h,
+            text_size=13,
+            filled=True,
+            border_radius=6,
+            border_color=ft.Colors.with_opacity(0.18, ft.Colors.ON_SURFACE),
+            content_padding=ft.Padding.symmetric(horizontal=10, vertical=0),
+        )
+
+        # ------------------------------------------------------------ #
+        #  Верхняя панель
+        # ------------------------------------------------------------ #
+        self.tools_text = ft.Text("", size=13, selectable=True,
+                                  color=ft.Colors.ON_SURFACE_VARIANT)
+        self.update_btn = ft.OutlinedButton(
+            "Обновить yt-dlp", icon=ft.Icons.SYSTEM_UPDATE, height=h,
+            on_click=self.on_update_ytdlp,
+            style=self._btn_style,
+        )
+        header = ft.Container(
+            content=ft.Row(
+                [
+                    ft.Icon(ft.Icons.MOVIE_CREATION_OUTLINED,
+                            color=ft.Colors.BLUE_500, size=24),
+                    ft.Text(APP_TITLE, size=17, weight=ft.FontWeight.W_600),
+                    ft.Container(expand=True),
+                    self.tools_text,
+                    self.update_btn,
+                ],
+                spacing=10,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            padding=ft.Padding.symmetric(horizontal=16, vertical=10),
+            border=ft.Border.only(
+                bottom=ft.BorderSide(1, ft.Colors.with_opacity(0.08, ft.Colors.ON_SURFACE))
+            ),
+        )
+
+        # ------------------------------------------------------------ #
+        #  ЗАГРУЗКА: caption + поле + кнопки + качество в одну строку
+        # ------------------------------------------------------------ #
         self.dir_field = ft.TextField(
-            label="Папка загрузки", value=str(paths.default_downloads_dir()),
-            dense=True, expand=True, read_only=False,
+            value=self.state.download_dir or str(paths.default_downloads_dir()),
+            expand=True,
+            on_change=lambda _e: self._save_settings(),
+            **field_style,
         )
-        self.pick_dir_btn = ft.OutlinedButton("Выбрать…", icon=ft.Icons.FOLDER_OPEN,
-                                              on_click=self.on_pick_dir)
-
-        # --- качество ---
+        self.pick_dir_btn = ft.OutlinedButton(
+            "Выбрать", icon=ft.Icons.FOLDER_OPEN, height=h,
+            on_click=self.on_pick_dir,
+            style=self._btn_style,
+        )
+        self.explorer_btn = ft.OutlinedButton(
+            "Проводник", icon=ft.Icons.FOLDER, height=h,
+            tooltip="Открыть папку загрузки в Проводнике Windows",
+            on_click=self.on_open_dir,
+            style=self._btn_style,
+        )
         self.quality_dd = ft.Dropdown(
-            label="Качество", value="Лучшее", dense=True, width=170,
+            value=self.state.quality if self.state.quality in QUALITY_CHOICES else "Лучшее",
+            width=132,
+            height=h,
+            text_size=13,
+            filled=True,
+            border_radius=6,
+            border_color=ft.Colors.with_opacity(0.18, ft.Colors.ON_SURFACE),
+            content_padding=ft.Padding.symmetric(horizontal=10, vertical=0),
             options=[ft.DropdownOption(key=label, text=label) for label in QUALITY_CHOICES],
+            on_select=lambda _e: self._save_settings(),
         )
 
-        # --- cookies / архив ---
-        self.cookies_field = ft.TextField(label="cookies.txt (необязательно)", dense=True,
-                                          expand=True, value=str(self._default_cookies()))
-        self.cookies_btn = ft.OutlinedButton("…", tooltip="Выбрать cookies.txt",
-                                             on_click=self.on_pick_cookies)
-        self.archive_switch = ft.Switch(label="Пропускать уже скачанные (archive)", value=False)
+        self.auth_status = ft.Text("Проверяю вход в YouTube…", size=13,
+                                   color=ft.Colors.ON_SURFACE_VARIANT)
 
-        # --- инструменты ---
-        self.tools_text = ft.Text("", size=12, selectable=True)
-        self.update_btn = ft.OutlinedButton("Обновить yt-dlp", icon=ft.Icons.SYSTEM_UPDATE,
-                                            on_click=self.on_update_ytdlp)
+        destination_row = ft.Row(
+            [
+                self._caption("ЗАГРУЗКА"),
+                ft.Container(content=self.dir_field, expand=True),
+                self.pick_dir_btn,
+                self.explorer_btn,
+                ft.Container(
+                    content=ft.Row(
+                        [
+                            ft.Text("Качество", size=13,
+                                    color=ft.Colors.ON_SURFACE_VARIANT),
+                            self.quality_dd,
+                        ],
+                        spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        tight=True,
+                    ),
+                ),
+            ],
+            spacing=10,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        )
+        # статус входа в интерфейсе не дублируем — он пишется в журнал
+        destination_card = self._card(destination_row)
 
-        # --- ввод ссылок ---
+        # ------------------------------------------------------------ #
+        #  ССЫЛКИ: caption + поле в одну строку, кнопки под полем
+        # ------------------------------------------------------------ #
+        # Высота многострочного поля определяется min_lines/max_lines
+        # (по умолчанию max_lines = 1, что и обрезало поле до одной строки).
+        # Высоту задаём числом строк, а не height/expand.
         self.urls_field = ft.TextField(
-            label="Ссылки на видео (по одной на строку, можно с #комментарием)",
-            multiline=True, min_lines=3, max_lines=6, dense=True, expand=True,
+            hint_text="Вставьте ссылки — по одной на строку. Можно с #комментарием.",
+            multiline=True,
+            min_lines=6,
+            max_lines=6,
+            text_size=13,
+            filled=True,
+            border_radius=6,
+            border_color=ft.Colors.with_opacity(0.18, ft.Colors.ON_SURFACE),
+            content_padding=ft.Padding.symmetric(horizontal=10, vertical=8),
         )
-        self.add_btn = ft.FilledButton("Добавить в список", icon=ft.Icons.ADD,
-                                       on_click=self.on_add_urls)
-        self.import_btn = ft.OutlinedButton("Импорт из файла…", icon=ft.Icons.FILE_OPEN,
-                                            on_click=self.on_import_file)
-        self.clear_btn = ft.TextButton("Очистить список", icon=ft.Icons.DELETE_SWEEP,
-                                       on_click=self.on_clear_list)
+        urls_field_box = ft.Container(content=self.urls_field, expand=True)
+        # одинаковая ширина у всех трёх кнопок
+        BTN_W = 132
+        self.add_btn = ft.FilledButton(
+            "Добавить", icon=ft.Icons.ADD, height=h, width=BTN_W,
+            on_click=self.on_add_urls,
+            style=self._btn_style,
+        )
+        self.clear_btn = ft.OutlinedButton(
+            "Очистить", icon=ft.Icons.DELETE_SWEEP, height=h, width=BTN_W,
+            on_click=self.on_clear_list,
+            style=self._btn_style,
+        )
+        self.summary_text = ft.Text("", size=13, weight=ft.FontWeight.W_600)
 
-        # --- очередь ---
-        self.jobs_list = ft.ListView(expand=True, spacing=6, auto_scroll=True)
-        self.queue_empty = ft.Text("Список пуст — добавь ссылки выше.", color=ft.Colors.GREY_500)
+        urls_row = ft.Row(
+            [
+                self._caption("ССЫЛКИ"),
+                urls_field_box,
+                ft.Column(
+                    [self.add_btn, self.clear_btn],
+                    spacing=6,
+                    tight=True,
+                ),
+            ],
+            spacing=10,
+            vertical_alignment=ft.CrossAxisAlignment.START,
+        )
+        urls_card = self._card(urls_row)
 
-        # --- журнал ---
-        self.log_list = ft.ListView(expand=True, spacing=1, auto_scroll=True)
+        # ------------------------------------------------------------ #
+        #  ОЧЕРЕДЬ: caption слева, список растягивается
+        # ------------------------------------------------------------ #
+        self.jobs_list = ft.ListView(expand=True, spacing=6, auto_scroll=True,
+                                     padding=ft.Padding.only(top=2, bottom=2))
+        self.queue_empty = ft.Container(
+            content=ft.Column(
+                [
+                    ft.Icon(ft.Icons.INBOX_OUTLINED, size=32,
+                            color=ft.Colors.with_opacity(0.35, ft.Colors.ON_SURFACE)),
+                    ft.Text("Список пуст", size=14, weight=ft.FontWeight.W_500,
+                            color=ft.Colors.ON_SURFACE_VARIANT),
+                ],
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                spacing=4,
+                tight=True,
+            ),
+            alignment=ft.Alignment.CENTER,
+            expand=True,
+        )
+        queue_list = ft.Container(
+            content=ft.Column([self.queue_empty, self.jobs_list], expand=True),
+            expand=True,
+        )
+        queue_header = ft.Row(
+            [
+                self._caption("ОЧЕРЕДЬ"),
+                ft.Container(expand=True),
+                self.summary_text,
+            ],
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        )
+        queue_card = ft.Container(
+            content=ft.Column(
+                [
+                    queue_header,
+                    ft.Row(
+                        [ft.Container(width=114), queue_list],
+                        spacing=10,
+                        vertical_alignment=ft.CrossAxisAlignment.START,
+                        expand=True,
+                    ),
+                ],
+                spacing=6,
+                expand=True,
+            ),
+            padding=ft.Padding.symmetric(horizontal=14, vertical=10),
+            border_radius=10,
+            bgcolor=ft.Colors.with_opacity(0.035, ft.Colors.ON_SURFACE),
+            border=ft.Border.all(1, ft.Colors.with_opacity(0.08, ft.Colors.ON_SURFACE)),
+            expand=True,
+        )
+
+        # ------------------------------------------------------------ #
+        #  ЖУРНАЛ
+        # ------------------------------------------------------------ #
+        self.log_list = ft.ListView(expand=True, spacing=2, auto_scroll=True,
+                                    padding=ft.Padding.symmetric(horizontal=10, vertical=6))
         self.log_container = ft.Container(
-            content=self.log_list, height=150, border_radius=8, padding=8,
-            bgcolor=ft.Colors.with_opacity(0.04, ft.Colors.ON_SURFACE),
+            content=self.log_list,
+            height=170,
+            border_radius=8,
+            bgcolor=ft.Colors.with_opacity(0.03, ft.Colors.ON_SURFACE),
+            border=ft.Border.all(1, ft.Colors.with_opacity(0.08, ft.Colors.ON_SURFACE)),
+            expand=True,
         )
+        # Старт/Стоп живут справа от журнала — отдельная нижняя панель не нужна
+        self.start_btn = ft.FilledButton(
+            "Старт", icon=ft.Icons.PLAY_ARROW, height=self.MAIN_BTN_H, width=120,
+            on_click=self.on_start,
+            style=self._btn_style,
+        )
+        self.stop_btn = ft.OutlinedButton(
+            "Стоп", icon=ft.Icons.STOP, height=self.MAIN_BTN_H, width=120,
+            on_click=self.on_stop, disabled=True,
+            style=self._btn_style,
+        )
+        self.save_failed_btn = ft.TextButton(
+            "Сохранить ошибки", icon=ft.Icons.SAVE_ALT, height=h,
+            on_click=self.on_save_failed, visible=False,
+            style=self._btn_style,
+        )
+        log_actions = ft.Column(
+            [
+                self.start_btn,
+                self.stop_btn,
+                ft.TextButton("Копировать", icon=ft.Icons.COPY, height=h,
+                              on_click=self.on_copy_log,
+                              style=self._btn_style,
+                              tooltip="Скопировать текст журнала в буфер обмена"),
+                self.save_failed_btn,
+                ft.Container(expand=True),
+            ],
+            spacing=6,
+            tight=True,
+        )
+        log_row = ft.Row(
+            [self._caption("ЖУРНАЛ"), self.log_container, log_actions],
+            spacing=10,
+            vertical_alignment=ft.CrossAxisAlignment.STRETCH,
+            expand=True,
+        )
+        log_card = self._card(log_row, expand=True)
 
-        # --- нижняя панель ---
-        self.start_btn = ft.FilledButton("Старт", icon=ft.Icons.PLAY_ARROW,
-                                         on_click=self.on_start)
-        self.stop_btn = ft.OutlinedButton("Стоп", icon=ft.Icons.STOP,
-                                          on_click=self.on_stop, disabled=True)
-        self.open_dir_btn = ft.TextButton("Открыть папку", icon=ft.Icons.FOLDER,
-                                          on_click=self.on_open_dir)
-        self.recover_btn = ft.TextButton("Разобрать temp", icon=ft.Icons.BUILD,
-                                         on_click=self.on_recover_temp,
-                                         tooltip="Склеить файлы, оставшиеся после сбоев")
-        self.summary_text = ft.Text("", size=12, weight=ft.FontWeight.W_500)
-        self.save_failed_btn = ft.TextButton("Сохранить ошибки в файл", icon=ft.Icons.SAVE_ALT,
-                                             on_click=self.on_save_failed, visible=False)
-
+        # ------------------------------------------------------------ #
+        #  Сборка
+        # ------------------------------------------------------------ #
         page.add(
             ft.Column(
                 [
-                    ft.Row([ft.Icon(ft.Icons.MOVIE, color=ft.Colors.BLUE_400),
-                            ft.Text(APP_TITLE, size=20, weight=ft.FontWeight.BOLD),
-                            ft.Container(expand=True),
-                            self.tools_text, self.update_btn],
-                           vertical_alignment=ft.CrossAxisAlignment.CENTER),
-                    ft.Divider(height=1),
-                    ft.Row([self.dir_field, self.pick_dir_btn, self.quality_dd]),
-                    ft.Row([self.cookies_field, self.cookies_btn, self.archive_switch]),
-                    ft.Row([self.urls_field]),
-                    ft.Row([self.add_btn, self.import_btn, self.clear_btn,
-                            ft.Container(expand=True), self.summary_text]),
-                    ft.Container(content=ft.Column([self.queue_empty, self.jobs_list], expand=True),
-                                 expand=True),
-                    ft.Text("Журнал", size=12, weight=ft.FontWeight.W_500),
-                    self.log_container,
-                    ft.Divider(height=1),
-                    ft.Row([self.start_btn, self.stop_btn, self.open_dir_btn,
-                            self.recover_btn, ft.Container(expand=True), self.save_failed_btn]),
+                    header,
+                    ft.Container(
+                        content=ft.Column(
+                            [destination_card, urls_card, queue_card, log_card],
+                            spacing=10,
+                            expand=True,
+                        ),
+                        padding=ft.Padding.symmetric(horizontal=16, vertical=12),
+                        expand=True,
+                    ),
                 ],
+                spacing=0,
                 expand=True,
-                spacing=8,
             )
         )
         self._toggle_queue_empty()
 
+
     # ------------------------------------------------------------------ #
     #  Мелкие помощники
     # ------------------------------------------------------------------ #
-    def _default_cookies(self) -> str:
-        cand = paths.data_dir() / "cookies.txt"
-        if cand.exists():
-            return str(cand)
-        # рядом со старыми скриптами, если приложение запущено из той же папки
-        legacy = paths.PROJECT_DIR.parent / "app" / "cookies.txt"
-        return str(legacy) if legacy.exists() else ""
+    def _apply_saved_state(self) -> None:
+        """Показывает сохранённый статус входа и восстанавливает историю."""
+        st = self.state
+        if st.auth_is_recent:
+            self.auth_status.value = f"{st.auth_browser}: вход подтверждён (сохранён)"
+            self.auth_status.color = ft.Colors.GREEN_600
+        elif st.auth_browser:
+            self.auth_status.value = (
+                f"{st.auth_browser}: вход сохранён, проверяю заново…"
+            )
+            self.auth_status.color = ft.Colors.ON_SURFACE_VARIANT
+        else:
+            # статус неизвестен — проверяем автоматически в фоне
+            self.auth_status.value = "Проверяю вход в YouTube…"
+            self.auth_status.color = ft.Colors.ON_SURFACE_VARIANT
+
+        if st.downloaded:
+            self.log(
+                f"История: {len(st.downloaded)} скачанных файлов. "
+                f"Добавленные ранее ссылки помечаются как «Уже скачано»."
+            )
+
+        # восстанавливаем очередь ссылок из прошлого запуска
+        if st.queue:
+            restored = 0
+            for item in st.queue:
+                url = str(item.get("url") or "").strip()
+                if not url or any(c.url == url for c in self.cards):
+                    continue
+                card = JobCard(url, self.on_remove_card)
+                saved_state = str(item.get("state") or "")
+                if saved_state in ("done", "failed", "cancelled", "pending"):
+                    card.set_state(saved_state, str(item.get("message") or ""))
+                self.cards.append(card)
+                self.jobs_list.controls.append(card)
+                restored += 1
+            if restored:
+                self._toggle_queue_empty()
+                self.safe_update(self.jobs_list, self.queue_empty)
+                self.log(f"Восстановлено из очереди: {restored}")
+
+        # фоновая проверка входа, чтобы не писать «Вход не проверен»
+        threading.Thread(target=self._check_auth_quietly, daemon=True).start()
+
+    def _check_auth_quietly(self) -> None:
+        """Проверяет вход на старте и ничего не открывает в браузере."""
+        try:
+            found = browsers.detect_browsers(check_login=True)
+            with_login = browsers.browsers_with_login(found)
+            if not found:
+                self.post(self._apply_auth_instruction,
+                          "Браузер не найден. Установите Firefox — он надёжнее.",
+                          [])
+                return
+            if not with_login:
+                self.post(self._apply_auth_instruction,
+                          "Вход в YouTube не найден ни в одном браузере.",
+                          [b.label for b in found])
+                return
+            for info in with_login:
+                profile = info.best_profile()
+                if not profile:
+                    continue
+                runner = ytdlp_runner.YtdlpRunner(
+                    browser=browsers.ytdlp_browser_arg(profile)
+                )
+                check = runner.check_auth()
+                if check.ok:
+                    self.post(self._apply_login_result, True,
+                              f"{info.label}: {check.message}", info.label)
+                    return
+                self.log(f"{info.label}: {check.message}", "warn")
+            self.post(self._apply_auth_instruction,
+                      "Не удалось подтвердить вход.", [i.label for i in with_login])
+        except Exception as exc:  # noqa: BLE001
+            print(f"[auth] check failed: {exc!r}", flush=True)
+
+    async def _apply_login_result(self, ok: bool, message: str, browser_label) -> None:
+        """Успешная проверка входа: зелёный статус + сохранение браузера."""
+        self.auth_status.value = message
+        self.auth_status.color = ft.Colors.GREEN_600 if ok else ft.Colors.ORANGE_600
+        if ok:
+            self.log(message, "ok")
+            if browser_label:
+                self._remember_auth(browser_label)
+        self.safe_update(self.auth_status)
+
+    async def _apply_auth_instruction(self, reason: str, installed: list) -> None:
+        """Показывает статус и пишет пошаговую инструкцию в журнал."""
+        self.auth_status.value = reason
+        self.auth_status.color = ft.Colors.ORANGE_600
+        self.safe_update(self.auth_status)
+
+        browsers_txt = ", ".join(installed) if installed else "не найдены"
+        self.log(reason, "warn")
+        self.log(f"Найденные браузеры: {browsers_txt}", "warn")
+        for line in (
+            "Как включить вход в YouTube:",
+            "  1. Откройте браузер (лучше Firefox).",
+            "  2. Зайдите на https://www.youtube.com и войдите в аккаунт Google.",
+            "  3. Убедитесь, что в браузере не включён мастер-пароль профиля.",
+            "  4. Закройте браузер (для Chrome/Edge это важно) и нажмите",
+            "     «Выполнить вход в YouTube» ещё раз.",
+        ):
+            self.log(line)
+
+    def _save_queue(self) -> None:
+        """Запоминает очередь ссылок, чтобы восстановить её после перезапуска."""
+        items = [
+            {
+                "url": card.url,
+                "state": getattr(card, "state", "pending"),
+                "message": card.status_text.value or "",
+            }
+            for card in self.cards
+        ]
+        self.state.set_queue(items)
+        state.save(self.state)
+
+    def _save_settings(self) -> None:
+        """Сохраняет настройки интерфейса (вызывается при их изменении)."""
+        self.state.download_dir = self.dir_field.value or ""
+        self.state.quality = self.quality_dd.value or "Лучшее"
+        state.save(self.state)
+
+    def _remember_auth(self, browser_label: str) -> None:
+        """Запоминает подтверждённый вход, чтобы показать его после перезапуска."""
+        self.state.auth_browser = browser_label
+        self.state.auth_verified_at = time.time()
+        state.save(self.state)
+
+    def _remember_download(self, url: str, title: str, path: Path, size: int) -> None:
+        self.state.add_downloaded(url, title, str(path), size)
+        state.save(self.state)
 
     def _toggle_queue_empty(self) -> None:
         self.queue_empty.visible = not self.cards
@@ -304,10 +707,15 @@ class App:
         colors = {"info": ft.Colors.ON_SURFACE_VARIANT, "warn": ft.Colors.ORANGE_600,
                   "error": ft.Colors.RED_400, "ok": ft.Colors.GREEN_600}
         stamp = time.strftime("%H:%M:%S")
-        row = ft.Text(f"[{stamp}] {message}", size=11, selectable=True,
+        line = f"[{stamp}] {message}"
+        row = ft.Text(line, size=13, selectable=True,
                       color=colors.get(level, ft.Colors.ON_SURFACE_VARIANT))
         with self._log_lock:
             self._pending_log.append(row)
+            # полный текст для копирования (не обрезается как UI-список)
+            self._log_lines.append(line)
+            if len(self._log_lines) > LOG_MAX_LINES:
+                del self._log_lines[: len(self._log_lines) - LOG_MAX_LINES]
         now = time.monotonic()
         if level in ("warn", "error", "ok") or now - self._last_update > 0.15:
             self._last_update = now
@@ -326,6 +734,41 @@ class App:
             self.log_list.update()
         except Exception:  # noqa: BLE001
             pass
+
+    # ------------------------------------------------------------------ #
+    #  Копирование журнала
+    # ------------------------------------------------------------------ #
+    def _log_text(self) -> str:
+        with self._log_lock:
+            return "\n".join(self._log_lines)
+
+    async def on_copy_log(self, e) -> None:
+        """Копирует журнал в буфер обмена.
+
+        Основной путь — сервис ``ft.Clipboard``; если клиент его не поддерживает,
+        на Windows используем PowerShell Set-Clipboard.
+        """
+        text = self._log_text()
+        if not text.strip():
+            self.log("Журнал пуст — копировать нечего", "warn")
+            return
+        copied = False
+        try:
+            clip = ft.Clipboard()
+            self.page.services.append(clip)
+            try:
+                await clip.set(text)
+                copied = True
+            finally:
+                self.page.services.remove(clip)
+        except Exception as exc:  # noqa: BLE001 - платформа может не поддерживать
+            print(f"[ui] Clipboard.set failed: {exc!r}", flush=True)
+        if not copied and sys.platform == "win32":
+            copied = _copy_via_powershell(text)
+        if copied:
+            self.log(f"Журнал скопирован в буфер ({len(text)} символов)", "ok")
+        else:
+            self.log("Не удалось скопировать журнал в буфер обмена", "error")
 
     def post(self, fn, *args) -> None:
         """Выполняет fn(*args) в event-loop Flet (безопасно из рабочих потоков).
@@ -393,7 +836,7 @@ class App:
         self.safe_update(self.tools_text)
 
     # ------------------------------------------------------------------ #
-    #  Обработчики: папка / cookies / качество
+    #  Обработчики: папка / качество
     # ------------------------------------------------------------------ #
     async def on_pick_dir(self, e) -> None:
         fp = ft.FilePicker()
@@ -405,68 +848,36 @@ class App:
             self.page.services.remove(fp)
         if path:
             self.dir_field.value = path
+            self._save_settings()
             self.safe_update(self.dir_field)
 
-    async def on_pick_cookies(self, e) -> None:
-        fp = ft.FilePicker()
-        self.page.services.append(fp)
-        try:
-            files = await fp.pick_files(
-                dialog_title="Выберите cookies.txt",
-                allowed_extensions=["txt"],
-                allow_multiple=False,
-            )
-        finally:
-            self.page.services.remove(fp)
-        if files:
-            self.cookies_field.value = files[0].path or ""
-            self.safe_update(self.cookies_field)
-
-    async def on_import_file(self, e) -> None:
-        fp = ft.FilePicker()
-        self.page.services.append(fp)
-        try:
-            files = await fp.pick_files(
-                dialog_title="Файл со ссылками (.txt)",
-                allowed_extensions=["txt"],
-                allow_multiple=False,
-            )
-        finally:
-            self.page.services.remove(fp)
-        if not files:
-            return
-        path = Path(files[0].path or "")
-        try:
-            content = path.read_text(encoding="utf-8", errors="replace")
-        except OSError as err:
-            self.log(f"Не удалось прочитать {path.name}: {err}", "error")
-            return
-        urls = parse_urls(content)
-        self.urls_field.value = (self.urls_field.value or "").rstrip() + "\n" + "\n".join(urls)
-        self.log(f"Импортировано ссылок: {len(urls)} из {path.name}")
-        self.safe_update(self.urls_field)
-
-    # ------------------------------------------------------------------ #
-    #  Обработчики: список
-    # ------------------------------------------------------------------ #
     def on_add_urls(self, e) -> None:
         urls = parse_urls(self.urls_field.value or "")
         existing = {c.url for c in self.cards}
         added = 0
+        known = 0
         for url in urls:
             if url in existing:
                 continue
             existing.add(url)
             card = JobCard(url, self.on_remove_card)
+            # помечаем ссылки, которые уже качались ранее (сохраняются между запусками)
+            if self.state.is_downloaded(url):
+                card.set_state("done", "Уже скачано ранее")
+                known += 1
             self.cards.append(card)
             self.jobs_list.controls.append(card)
             added += 1
         if added:
             self.urls_field.value = ""
-            self.log(f"Добавлено в очередь: {added}")
+            msg = f"Добавлено в очередь: {added}"
+            if known:
+                msg += f" (из них уже скачано ранее: {known})"
+            self.log(msg)
         else:
             self.log("Новых ссылок не найдено", "warn")
         self._toggle_queue_empty()
+        self._save_queue()
         self.safe_update(self.jobs_list, self.urls_field, self.queue_empty)
 
     def on_remove_card(self, card: JobCard) -> None:
@@ -475,6 +886,7 @@ class App:
             if card in self.jobs_list.controls:
                 self.jobs_list.controls.remove(card)
             self._toggle_queue_empty()
+            self._save_queue()
             self.safe_update(self.jobs_list, self.queue_empty)
 
     def on_clear_list(self, e) -> None:
@@ -485,6 +897,7 @@ class App:
         self.cards.clear()
         self.jobs_list.controls.clear()
         self._toggle_queue_empty()
+        self._save_queue()
         self.safe_update(self.jobs_list, self.queue_empty)
 
     # ------------------------------------------------------------------ #
@@ -502,12 +915,18 @@ class App:
             return
 
         out_dir = Path(self.dir_field.value or paths.default_downloads_dir())
-        cookies = Path(self.cookies_field.value) if (self.cookies_field.value or "").strip() else None
-        if cookies and not cookies.is_file():
-            self.log(f"cookies.txt не найден: {cookies}", "warn")
-            cookies = None
 
-        archive = (paths.data_dir() / "downloaded.txt") if self.archive_switch.value else None
+        # уже скачанное пропускаем всегда (зачем качать повторно)
+        archive = paths.data_dir() / "downloaded.txt"
+
+        # источники cookie: только браузеры (файл cookies.txt убран из-за
+        # риска утечки — это фактически пароль от Google-аккаунта)
+        sources = jobs.build_cookie_sources(log=self.log)
+        if not sources:
+            self.log("Cookie не найдены — откройте браузер и войдите в YouTube", "warn")
+
+        # перед стартом всегда чиним оставшиеся temp-файлы от прошлых сбоев
+        self._recover_temp_before_start(out_dir)
 
         self.stop_requested.clear()
         self.start_btn.disabled = True
@@ -517,7 +936,7 @@ class App:
         quality = QUALITY_CHOICES.get(self.quality_dd.value or "Лучшее", "best")
         self.worker = threading.Thread(
             target=self._worker_main,
-            args=(pending, out_dir, cookies, quality, archive),
+            args=(pending, out_dir, sources, quality, archive),
             daemon=True,
         )
         self.worker.start()
@@ -528,10 +947,23 @@ class App:
         if self.downloader:
             self.downloader.cancel()
 
-    def _worker_main(self, cards, out_dir: Path, cookies, quality: str, archive) -> None:
+    def _worker_main(self, cards, out_dir: Path, sources, quality: str, archive) -> None:
         ok_count = 0
         failed: list[tuple[JobCard, str]] = []
         total = len(cards)
+        # индекс рабочего источника cookie; растёт при ошибке, связанной с cookie
+        src_index = 0
+
+        def make_downloader(src, card):
+            return jobs.Downloader(
+                out_dir=out_dir,
+                browser=src.browser if src else None,
+                preferred_quality=quality,
+                archive=archive,
+                on_log=lambda m, c=card: self._on_downloader_log(c, m),
+                on_stage=lambda s, c=card: self._set_card_status(c, s),
+                on_progress=lambda p, c=card: self._on_progress(c, p),
+            )
         try:
             for idx, card in enumerate(cards, 1):
                 # карточка в очереди: полоска прогресса не нужна
@@ -543,22 +975,38 @@ class App:
                     continue
 
                 self._set_card(card, "working", f"Анализ… ({idx} из {total})")
-                downloader = jobs.Downloader(
-                    out_dir=out_dir,
-                    cookies=cookies,
-                    preferred_quality=quality,
-                    archive=archive,
-                    on_log=lambda m, c=card: self._on_downloader_log(c, m),
-                    on_stage=lambda s, c=card: self._set_card_status(c, s),
-                    on_progress=lambda p, c=card: self._on_progress(c, p),
-                )
-                self.downloader = downloader
-                try:
-                    result = downloader.run(card.url)
-                finally:
-                    self.downloader = None
 
-                if result.ok and result.output:
+                # Перебор источников cookie: при ошибке авторизации
+                # переходим к следующему (браузер → другой браузер → файл).
+                result = None
+                while True:
+                    src = sources[src_index] if src_index < len(sources) else None
+                    downloader = make_downloader(src, card)
+                    self.downloader = downloader
+                    try:
+                        result = downloader.run(card.url)
+                    finally:
+                        self.downloader = None
+
+                    if result.ok:
+                        break
+                    info = errors.classify(result.error or "")
+                    if not info.retry_with_cookie or src_index + 1 >= len(sources):
+                        break
+                    src_index += 1
+                    nxt = sources[src_index]
+                    self.log(
+                        f"{src.label if src else 'без cookie'}: {info.title}. "
+                        f"Пробую {nxt.label}…", "warn"
+                    )
+                    self._set_card(card, "working", f"Повтор: {nxt.label}")
+
+                if result is None:
+                    result_ok = False
+                else:
+                    result_ok = bool(result.ok and result.output)
+
+                if result_ok:
                     ok_count += 1
                     # перед сменой состояния дорисовываем полоску до конца,
                     # иначе на клиенте остаётся «недогруженный» кадр прогресса
@@ -567,10 +1015,19 @@ class App:
                     self.post(self._apply_card_state, card, "done",
                               f"Готово: {result.output.name} ({ytdlp_runner.human_size(size)})")
                     self.log(f"✓ {result.title or card.url}", "ok")
+                    # запоминаем в истории, чтобы после перезапуска не качать снова
+                    self._remember_download(
+                        card.url, result.title or result.output.name,
+                        result.output, size,
+                    )
                 else:
-                    self._set_card(card, "error", f"Ошибка: {result.error}")
-                    failed.append((card, result.error))
-                    self.log(f"✗ {card.url}: {result.error}", "error")
+                    err_text = result.error if result else "нет результата"
+                    self._set_card(card, "error", f"Ошибка: {err_text}")
+                    failed.append((card, err_text))
+                    self.log(f"✗ {card.url}: {err_text}", "error")
+                    advice = errors.classify(err_text).advice
+                    if advice:
+                        self.log(advice, "warn")
 
             self._set_card_summary(
                 f"Успешно: {ok_count} из {total}" + (f"   ·   ошибок: {len(failed)}" if failed else "")
@@ -586,6 +1043,7 @@ class App:
         self.start_btn.disabled = False
         self.stop_btn.disabled = True
         self.safe_update(self.start_btn, self.stop_btn)
+        self._save_queue()   # сохраняем итоговые состояния карточек
         await self._apply_failed_button()
 
     # ------------------------------------------------------------------ #
@@ -705,30 +1163,55 @@ class App:
     #  Прочее
     # ------------------------------------------------------------------ #
     def on_open_dir(self, e) -> None:
-        target = Path(self.dir_field.value or paths.default_downloads_dir())
+        """Открывает папку загрузки в Проводнике Windows (не в браузере)."""
+        raw = (self.dir_field.value or "").strip().strip('"').strip("'")
+        target = Path(raw) if raw else paths.default_downloads_dir()
         try:
             target.mkdir(parents=True, exist_ok=True)
-            webbrowser.open(target.as_uri())
+        except OSError as err:
+            self.log(f"Не удалось создать папку {target}: {err}", "error")
+            return
+        if not target.is_dir():
+            self.log(f"Папка не найдена: {target}", "error")
+            return
+        try:
+            if os.name == "nt":
+                # explorer.exe надёжнее os.startfile: не зависит от
+                # ассоциаций и не открывает браузер
+                import subprocess
+                subprocess.Popen(["explorer", str(target)])
+            else:
+                import subprocess
+                opener = "open" if sys.platform == "darwin" else "xdg-open"
+                subprocess.Popen([opener, str(target)], close_fds=True)
+            self.log(f"Открываю папку: {target}")
         except Exception as err:  # noqa: BLE001
             self.log(f"Не удалось открыть папку: {err}", "error")
 
-    def on_recover_temp(self, e) -> None:
-        base = Path(self.dir_field.value or paths.default_downloads_dir())
-        found = jobs.collect_temp_files(base)
-        if not found:
-            self.log("Папок temp с файлами не найдено")
+    def _recover_temp_before_start(self, base: Path) -> None:
+        """Склеивает файлы, оставшиеся в папках temp после прошлых сбоев.
+
+        Вызывается автоматически при нажатии «Старт» — отдельная кнопка
+        не нужна.
+        """
+        try:
+            found = jobs.collect_temp_files(base)
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"Не удалось проверить temp: {exc}", "warn")
             return
-        self.log(f"Найдено папок temp: {len(found)}")
-
-        def work():
-            for temp in found:
+        if not found:
+            return
+        self.log(f"Найдено папок temp: {len(found)} — разбираю перед загрузкой")
+        for temp in found:
+            try:
                 res = jobs.recover_temp_dir(temp, lambda m: self.log(m))
-                if res.ok and res.output:
-                    self.log(f"Восстановлено: {res.output}", "ok")
-                else:
-                    self.log(f"Не удалось восстановить: {temp} ({res.error})", "warn")
-
-        threading.Thread(target=work, daemon=True).start()
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"Ошибка разбора {temp}: {exc}", "warn")
+                continue
+            if res.ok and res.output:
+                self.log(f"Восстановлено: {res.output}", "ok")
+            else:
+                self.log(f"Не удалось восстановить: {temp} ({res.error})", "warn")
 
     async def on_update_ytdlp(self, e) -> None:
         if getattr(self, "_updating", False):

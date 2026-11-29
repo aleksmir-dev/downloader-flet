@@ -18,12 +18,65 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from . import media, paths, ytdlp_runner as ytdlp
+from . import browsers, media, paths, ytdlp_runner as ytdlp
 from .ytdlp_runner import DownloadProgress, human_size
 
 ProgressCb = Callable[[DownloadProgress], None]
 LogCb = Callable[[str], None]
 StageCb = Callable[[str], None]
+
+
+# --------------------------------------------------------------------------- #
+#  Выбор источника cookie
+# --------------------------------------------------------------------------- #
+@dataclass
+class CookieSource:
+    """Источник cookie для yt-dlp.
+
+    Поддерживается только чтение из профиля браузера
+    (``--cookies-from-browser``). Файл cookies.txt сознательно не
+    используется: это фактически доступ к Google-аккаунту пользователя,
+    и его легко случайно слить.
+    """
+
+    browser: str = ""            # аргумент для --cookies-from-browser
+    label: str = ""
+
+
+def build_cookie_sources(log: LogCb | None = None) -> list[CookieSource]:
+    """Список источников cookie в порядке приоритета.
+
+    Сначала браузеры с найденным входом (Firefox → Chrome → …), затем
+    остальные установленные браузеры.
+    """
+    log = log or (lambda _m: None)
+    found = browsers.detect_browsers(check_login=True)
+    sources: list[CookieSource] = []
+
+    with_login = browsers.browsers_with_login(found)
+    without_login = [b for b in found if not b.has_login]
+
+    for info in with_login:
+        profile = info.best_profile()
+        if profile:
+            sources.append(CookieSource(
+                browser=browsers.ytdlp_browser_arg(profile),
+                label=f"{info.label} (вход найден)",
+            ))
+
+    for info in without_login:
+        profile = info.best_profile()
+        if profile:
+            sources.append(CookieSource(
+                browser=browsers.ytdlp_browser_arg(profile),
+                label=f"{info.label} (вход не найден)",
+            ))
+
+    for src in sources:
+        log(f"Источник cookie: {src.label}")
+    if not sources:
+        log("Источники cookie не найдены")
+    return sources
 
 
 class Cancelled(RuntimeError):
@@ -134,21 +187,23 @@ class Downloader:
     def __init__(
         self,
         out_dir: Path,
-        cookies: Path | None = None,
         preferred_quality: str = "best",   # "best" | "1080" | "720" | "480" | "360"
         on_log: LogCb | None = None,
         on_stage: StageCb | None = None,
         on_progress: ProgressCb | None = None,
         archive: Path | None = None,
+        browser: str | None = None,        # --cookies-from-browser
     ) -> None:
         self.out_dir = out_dir
-        self.cookies = cookies
         self.preferred_quality = preferred_quality
         self.on_log = on_log or (lambda _m: None)
         self.on_stage = on_stage or (lambda _s: None)
         self.on_progress = on_progress
         self.archive = archive
-        self.runner = ytdlp.YtdlpRunner(cookies=cookies, archive=archive)
+        self.browser = browser
+        self.runner = ytdlp.YtdlpRunner(
+            archive=archive, browser=browser
+        )
 
     # ------------------------------------------------------------------ #
     def cancel(self) -> None:

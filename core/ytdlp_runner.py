@@ -17,7 +17,7 @@ import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from . import paths
 
@@ -70,6 +70,19 @@ class DownloadResult:
     returncode: int = 0
     files: list[str] = field(default_factory=list)
     error: str = ""
+
+
+@dataclass
+class AuthCheck:
+    """Результат проверки входа в YouTube."""
+
+    ok: bool
+    message: str = ""
+    kind: Any = None   # core.errors.ErrorKind
+
+
+# Нейтральное публичное видео для проверки авторизации.
+TEST_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 
 
 # --------------------------------------------------------------------------- #
@@ -183,17 +196,22 @@ def update_ytdlp(log: Callable[[str], None] | None = None) -> tuple[bool, str]:
 #  Запуск загрузки
 # --------------------------------------------------------------------------- #
 class YtdlpRunner:
-    """Запускает yt-dlp и транслирует прогресс/лог через callback'и."""
+    """Запускает yt-dlp и транслирует прогресс/лог через callback'и.
+
+    Cookie берутся только из профиля браузера (``--cookies-from-browser``).
+    Файл cookies.txt не поддерживается намеренно: это фактически пароль
+    от Google-аккаунта пользователя и легко утекает.
+    """
 
     def __init__(
         self,
         ffmpeg: Path | None = None,
-        cookies: Path | None = None,
         archive: Path | None = None,
+        browser: str | None = None,
     ) -> None:
         self.exe = paths.find_ytdlp()
         self.ffmpeg = ffmpeg or paths.find_ffmpeg()
-        self.cookies = cookies
+        self.browser = browser
         self.archive = archive
         self._proc: subprocess.Popen | None = None
         self._cancelled = False
@@ -216,11 +234,19 @@ class YtdlpRunner:
         ]
         if self.ffmpeg:
             args += ["--ffmpeg-location", str(self.ffmpeg)]
-        if self.cookies and Path(self.cookies).is_file():
-            args += ["--cookies", str(self.cookies)]
+        if self.browser:
+            args += ["--cookies-from-browser", self.browser]
         if self.archive:
             args += ["--download-archive", str(self.archive)]
         return args
+
+    # ------------------------------------------------------------------ #
+    def cookie_source_label(self) -> str:
+        """Человекочитаемое описание источника cookie (для лога)."""
+        if self.browser:
+            name = self.browser.split(":", 1)[0]
+            return f"cookie из браузера {name}"
+        return "без cookie"
 
     # ------------------------------------------------------------------ #
     def info(self, url: str, timeout: int = 120) -> dict:
@@ -232,6 +258,28 @@ class YtdlpRunner:
         if res.returncode != 0:
             raise RuntimeError(_clean_error(res.stderr or res.stdout))
         return json.loads(res.stdout)
+
+    # ------------------------------------------------------------------ #
+    def check_auth(self, url: str = TEST_URL, timeout: int = 90) -> "AuthCheck":
+        """Пробный запрос к YouTube: подтверждён ли вход.
+
+        Возвращает AuthCheck(ok, message, kind) — не бросает исключений,
+        чтобы UI мог просто показать результат.
+        """
+        from . import errors
+
+        if not self.available():
+            return AuthCheck(False, "yt-dlp не найден", errors.ErrorKind.UNKNOWN)
+        try:
+            info = self.info(url, timeout=timeout)
+        except Exception as exc:  # noqa: BLE001
+            text = str(exc)
+            info_err = errors.classify(text)
+            return AuthCheck(False, f"{info_err.title}. {info_err.advice}".strip(),
+                             info_err.kind)
+        name = str(info.get("uploader") or info.get("channel") or "")
+        return AuthCheck(True, f"Вход подтверждён ({name})" if name else "Вход подтверждён",
+                         errors.ErrorKind.UNKNOWN)
 
     # ------------------------------------------------------------------ #
     def download(
