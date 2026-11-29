@@ -1012,22 +1012,26 @@ class App:
                 if result is None:
                     result_ok = False
                 else:
-                    result_ok = bool(result.ok and result.output)
+                    # «уже скачано» — тоже успех, даже если файл не найден
+                    result_ok = bool(result.ok and (result.output or result.skipped))
 
                 if result_ok:
                     ok_count += 1
-                    # перед сменой состояния дорисовываем полоску до конца,
-                    # иначе на клиенте остаётся «недогруженный» кадр прогресса
                     self.post(self._apply_finish_progress, card)
-                    size = result.output.stat().st_size if result.output.exists() else 0
-                    self.post(self._apply_card_state, card, "done",
-                              f"Готово: {result.output.name} ({ytdlp_runner.human_size(size)})")
-                    self.log(f"✓ {result.title or card.url}", "ok")
-                    # запоминаем в истории, чтобы после перезапуска не качать снова
-                    self._remember_download(
-                        card.url, result.title or result.output.name,
-                        result.output, size,
-                    )
+                    if result.skipped and result.output is None:
+                        self.post(self._apply_card_state, card, "done",
+                                  "Уже скачано ранее")
+                        self.log(f"✓ {result.title or card.url} — уже скачано", "ok")
+                    else:
+                        size = result.output.stat().st_size if result.output.exists() else 0
+                        self.post(self._apply_card_state, card, "done",
+                                  f"Готово: {result.output.name} ({ytdlp_runner.human_size(size)})")
+                        self.log(f"✓ {result.title or card.url}", "ok")
+                        # запоминаем в истории, чтобы после перезапуска не качать снова
+                        self._remember_download(
+                            card.url, result.title or result.output.name,
+                            result.output, size,
+                        )
                 else:
                     err_text = result.error if result else "нет результата"
                     self._set_card(card, "error", f"Ошибка: {err_text}")

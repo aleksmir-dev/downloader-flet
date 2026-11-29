@@ -70,6 +70,7 @@ class DownloadResult:
     returncode: int = 0
     files: list[str] = field(default_factory=list)
     error: str = ""
+    skipped: bool = False      # видео уже было в архиве — качать не нужно
 
 
 @dataclass
@@ -309,14 +310,21 @@ class YtdlpRunner:
         on_progress: Callable[[DownloadProgress], None] | None = None,
         on_log: Callable[[str], None] | None = None,
         out_template: str | None = None,
+        use_archive: bool = False,
     ) -> DownloadResult:
+        """Скачивает URL.
+
+        ``use_archive=True`` включает --download-archive (пропуск уже
+        скачанного). Для покачивания отдельных потоков (видео/аудио по
+        format_id) архив не нужен — он бы пропустил сам поток.
+        """
         if not self.available():
             return DownloadResult(False, -1, error="yt-dlp не найден")
 
         out_dir.mkdir(parents=True, exist_ok=True)
         out_tmpl = out_template or "%(title)s.%(ext)s"
 
-        args = self.base_args(archive=True)
+        args = self.base_args(archive=use_archive)
         args += ["-o", str(out_dir / out_tmpl), "--no-simulate"]
         if format_selector:
             args += ["-f", format_selector]
@@ -324,6 +332,7 @@ class YtdlpRunner:
 
         files: list[str] = []
         errors: list[str] = []
+        _plain_lines: list[str] = []   # весь вывод — для распознавания «уже в архиве»
         self._cancelled = False
 
         try:
@@ -343,7 +352,9 @@ class YtdlpRunner:
             return DownloadResult(False, -1, error=f"Не удалось запустить yt-dlp: {e}")
 
         assert self._proc.stdout is not None
-        self._handle_proc_output(self._proc, on_progress, on_log, files, errors)
+        self._handle_proc_output(
+            self._proc, on_progress, on_log, files, errors, _plain_lines
+        )
 
         rc = self._proc.wait()
         self._proc = None
@@ -352,6 +363,11 @@ class YtdlpRunner:
             return DownloadResult(False, rc, files=files, error="Отменено пользователем")
         if rc != 0:
             return DownloadResult(False, rc, files=files, error=_clean_error("\n".join(errors)))
+        # Видео уже было скачано ранее (--download-archive): rc=0, файлов нет.
+        if use_archive and not files and any(
+            "already been recorded in the archive" in e for e in errors + _plain_lines
+        ):
+            return DownloadResult(True, rc, files=files, skipped=True)
         return DownloadResult(True, rc, files=files)
 
     # ------------------------------------------------------------------ #
@@ -362,6 +378,7 @@ class YtdlpRunner:
         on_log: Callable[[str], None] | None,
         files: list[str],
         errors: list[str],
+        plain_lines: list[str] | None = None,
     ) -> None:
         """Читает stdout построчно: отделяет строки прогресса от обычного лога.
 
@@ -386,6 +403,8 @@ class YtdlpRunner:
             line = segment.rstrip("\r\n")
             if not line.strip():
                 return
+            if plain_lines is not None:
+                plain_lines.append(line)
             for pattern in (
                 r"\[download\] Destination: (.+)$",
                 r'\[Merger\] Merging formats into "(.+)"',

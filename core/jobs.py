@@ -256,6 +256,7 @@ class Downloader:
                 out_template=template,
                 on_progress=self.on_progress,
                 on_log=self.on_log,
+                use_archive=False,
             )
             if result.ok and result.files:
                 path = Path(result.files[-1])
@@ -303,7 +304,15 @@ class Downloader:
                 out_template="%(title)s.%(ext)s",
                 on_progress=self.on_progress,
                 on_log=self.on_log,
+                use_archive=True,
             )
+            if result.skipped:
+                # Уже скачано ранее: повторять ручной путь бессмысленно —
+                # yt-dlp будет пропускать видео по кругу.
+                self.on_log("Видео уже скачано ранее — пропускаю")
+                existing = self._find_existing(title)
+                return JobResult(True, url, title=title, output=existing,
+                                 skipped=True)
             if result.ok and result.files:
                 last = Path(result.files[-1])
                 if last.suffix.lower() != ".mp4":
@@ -359,6 +368,22 @@ class Downloader:
             False, url, title=title,
             error="видео без звука и аудиодорожка не найдена",
         )
+
+    # ------------------------------------------------------------------ #
+    def _find_existing(self, title: str) -> Path | None:
+        """Ищет уже скачанный файл видео в папке загрузки (по названию)."""
+        name = safe_filename(title)
+        try:
+            for cand in self.out_dir.iterdir():
+                if not cand.is_file():
+                    continue
+                if cand.suffix.lower() not in (".mp4", ".mkv", ".webm", ".mov", ".avi"):
+                    continue
+                if cand.stem == name or cand.stem.startswith(name[:60]):
+                    return cand
+        except OSError:
+            pass
+        return None
 
     # ------------------------------------------------------------------ #
     def _to_mp4(self, path: Path) -> Path:
