@@ -1,10 +1,10 @@
-; Inno Setup script для YouTube Downloader.
+; Inno Setup script для Video Downloader.
 ;
 ; Собирает установщик из готовой сборки flet build windows.
 ; Запуск (в GitHub Actions или локально):
 ;   iscc /DAppVersion=1.0.0 /DSourceDir="build\windows\x64\runner\Release" installer\installer.iss
 ;
-; Результат: <SourceDir>\..\..\..\..\YouTubeDownloader-Setup-<версия>.exe
+; Результат: <SourceDir>\..\..\..\..\VideoDownloader-Setup-<версия>.exe
 ; (путь задаётся параметром OutputDir ниже)
 
 #ifndef AppVersion
@@ -15,9 +15,9 @@
   #define SourceDir "..\build\windows\x64\runner\Release"
 #endif
 
-#define AppName "YouTube Downloader"
+#define AppName "Video Downloader"
 #define AppPublisher "Aleks"
-#define AppExeName "youtube-downloader.exe"
+#define AppExeName "video-downloader.exe"
 
 [Setup]
 ; Уникальный идентификатор приложения; НЕ менять между версиями
@@ -28,7 +28,7 @@ AppVerName={#AppName} {#AppVersion}
 AppPublisher={#AppPublisher}
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
-OutputBaseFilename=YouTubeDownloader-Setup-{#AppVersion}
+OutputBaseFilename=VideoDownloader-Setup-{#AppVersion}
 OutputDir=..\dist
 Compression=lzma2/max
 SolidCompression=yes

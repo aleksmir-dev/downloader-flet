@@ -195,7 +195,7 @@ def update_ytdlp(log: Callable[[str], None] | None = None) -> tuple[bool, str]:
     try:
         req = urllib.request.Request(
             YTDLP_UPDATE_URL,
-            headers={"User-Agent": "YouTubeDownloaderFlet/1.0"},
+            headers={"User-Agent": "VideoDownloaderFlet/1.0"},
         )
         with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as f:
             while True:

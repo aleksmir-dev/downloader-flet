@@ -16,6 +16,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Имя папки пользовательских данных: %LOCALAPPDATA%\YouTubeDownloaderFlet.
+# НЕ МЕНЯТЬ: в этой папке лежат yt-dlp, архив скачанного (downloaded.txt),
+# state.json и настройки. Переименование потеряет историю у пользователей.
 APP_NAME = "YouTubeDownloaderFlet"
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent

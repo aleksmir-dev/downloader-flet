@@ -78,21 +78,21 @@ jobs:
           python -c "from flet.cli import main; main()" build windows --verbose --yes `
             --no-rich-output `
             --exclude "installer" `
-            --project "youtube-downloader"
+            --project "video-downloader"
 
       - name: Prepare portable package
         shell: pwsh
         run: |
           $src = "build\windows\x64\runner\Release"
-          if (-not (Test-Path "$src\youtube-downloader.exe")) {
+          if (-not (Test-Path "$src\video-downloader.exe")) {
             # на случай смены структуры каталогов в другой версии flet
-            $exe = Get-ChildItem -Path build -Recurse -Filter "youtube-downloader.exe" -ErrorAction SilentlyContinue |
+            $exe = Get-ChildItem -Path build -Recurse -Filter "video-downloader.exe" -ErrorAction SilentlyContinue |
               Select-Object -First 1
-            if (-not $exe) { throw "youtube-downloader.exe не найден в build/" }
+            if (-not $exe) { throw "video-downloader.exe не найден в build/" }
             $src = $exe.DirectoryName
             Write-Host "EXE найден в: $src"
           }
-          $out = "dist\YouTubeDownloader-portable"
+          $out = "dist\VideoDownloader-portable"
           New-Item -ItemType Directory -Path $out -Force | Out-Null
           Copy-Item -Path "$src\*" -Destination $out -Recurse -Force
           Write-Host "Содержимое портативного пакета:"
@@ -102,8 +102,8 @@ jobs:
         shell: pwsh
         run: |
           $ver = "${{ github.event.inputs.version || github.ref_name }}"
-          $zip = "dist\YouTubeDownloader-portable-$ver.zip"
-          Compress-Archive -Path "dist\YouTubeDownloader-portable\*" `
+          $zip = "dist\VideoDownloader-portable-$ver.zip"
+          Compress-Archive -Path "dist\VideoDownloader-portable\*" `
             -DestinationPath $zip -CompressionLevel Optimal
           $size = (Get-Item $zip).Length / 1MB
           Write-Host ("Архив: {0} ({1:N1} МБ)" -f $zip, $size)
@@ -123,7 +123,7 @@ jobs:
           $ver = "${{ github.event.inputs.version || github.ref_name }}"
           if ($ver -match '^v?\d+\.\d+') { $ver = $ver.TrimStart('v') } else { $ver = "1.0.0" }
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          $src  = (Resolve-Path "dist\YouTubeDownloader-portable").Path
+          $src  = (Resolve-Path "dist\VideoDownloader-portable").Path
           New-Item -ItemType Directory -Path "dist" -Force | Out-Null
           & $iscc "/DAppVersion=$ver" "/DSourceDir=$src" "installer\installer.iss"
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup завершился с кодом $LASTEXITCODE" }
@@ -132,7 +132,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: YouTubeDownloader-${{ github.event.inputs.version || github.ref_name }}
+          name: VideoDownloader-${{ github.event.inputs.version || github.ref_name }}
           path: |
             dist/*.zip
             dist/*Setup*.exe
