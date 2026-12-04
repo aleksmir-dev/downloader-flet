@@ -30,11 +30,16 @@ class VideoFormat:
     ext: str = ""
     filesize: int = 0
     codec: str = ""
+    language: str = ""          # для цельных потоков (HLS): дорожка внутри файла
+    is_original: bool = False
 
     @property
     def label(self) -> str:
         fps = f"{int(self.fps)}fps " if self.fps and self.fps > 30 else ""
-        return f"{self.height}p {fps}({self.ext})".replace("  ", " ")
+        base = f"{self.height}p {fps}({self.ext})".replace("  ", " ")
+        if self.language:
+            base += f" [{self.language}]"
+        return base
 
 
 @dataclass
@@ -154,6 +159,8 @@ def analyze(info: dict, url: str = "") -> VideoInfo:
         elif has_video and has_audio and (height >= 360 or codec_unknown):
             # Цельный поток: либо нормальное разрешение, либо кодек неизвестен
             # (OK/HLS — разрешение может отсутствовать или быть < 360)
+            c_lang = str(fmt.get("language") or "").lower()
+            c_note = str(fmt.get("format_note") or "").lower()
             combined.append(VideoFormat(
                 format_id=fid,
                 height=height,
@@ -161,6 +168,8 @@ def analyze(info: dict, url: str = "") -> VideoInfo:
                 ext=fmt.get("ext") or "",
                 filesize=_size(fmt),
                 codec=str(vcodec),
+                language=c_lang,
+                is_original="original" in c_note or "default" in c_note,
             ))
 
     videos.sort(key=lambda t: (t[0], -t[1].height))
@@ -175,7 +184,15 @@ def analyze(info: dict, url: str = "") -> VideoInfo:
 
     # Сначала язык (русский важнее), потом качество: битрейт, затем приоритет
     audios.sort(key=lambda t: (_audio_lang_rank(t[1]), -t[1].abr, t[0]))
-    combined.sort(key=lambda f: (-f.height, -f.fps))
+    def _combined_rank(f: VideoFormat) -> int:
+        if f.language.startswith("ru"):
+            return 0
+        if f.is_original:
+            return 1
+        return 2
+
+    # Сначала язык (русский), потом разрешение и fps
+    combined.sort(key=lambda f: (_combined_rank(f), -f.height, -f.fps))
 
     # Без дублей высоты: достаточно лучшего варианта на каждое разрешение.
     seen_heights: set[int] = set()
