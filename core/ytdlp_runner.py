@@ -85,6 +85,33 @@ class AuthCheck:
 # Нейтральное публичное видео для проверки авторизации.
 TEST_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 
+# Проверочные ссылки по источникам. Для VK/OK важен не «вход» как таковой,
+# а то, что профиль браузера рабочий и сервис доступен (приватные видео
+# требуют входа, публичные — нет). Если проверка не удалась, это не
+# блокирует скачивание: решение принимает сам yt-dlp при загрузке.
+TEST_URLS: dict[str, str] = {
+    "youtube": TEST_URL,
+    "vk": "https://vk.com/video-220754053_456239090",
+    "ok": "https://ok.ru/video/1122334455",
+}
+
+
+def source_of(url: str) -> str:
+    """Определяет источник ссылки: youtube | vk | ok | ''."""
+    low = (url or "").lower()
+    if "youtube.com" in low or "youtu.be" in low:
+        return "youtube"
+    if "vk.com" in low or "vkvideo.ru" in low or "vk.ru" in low:
+        return "vk"
+    if "ok.ru" in low or "odnoklassniki.ru" in low:
+        return "ok"
+    return ""
+
+
+def test_url_for(url: str) -> str:
+    """Проверочная ссылка, соответствующая источнику исходного URL."""
+    return TEST_URLS.get(source_of(url), TEST_URL)
+
 
 # --------------------------------------------------------------------------- #
 #  Вспомогательное

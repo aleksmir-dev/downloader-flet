@@ -27,6 +27,9 @@ import flet as ft
 from core import browsers, errors, jobs, paths, state, ytdlp_runner
 
 APP_TITLE = "Video Downloader — YouTube • OK • VK"
+
+# Человекочитаемые названия источников (ключи — из ytdlp_runner.source_of)
+SRC_LABELS = {"youtube": "YouTube", "vk": "VK", "ok": "OK"}
 QUALITY_CHOICES = {
     "Лучшее": "best",
     "До 1080p": "1080",
@@ -630,37 +633,70 @@ class App:
         threading.Thread(target=self._check_auth_quietly, daemon=True).start()
 
     def _check_auth_quietly(self) -> None:
-        """Проверяет вход на старте и ничего не открывает в браузере."""
+        """Проверяет вход на старте и ничего не открывает в браузере.
+
+        Проверяются все источники, которые есть в очереди (YouTube, VK, OK),
+        и для каждого ищется браузер, через который вход работает.
+        Для VK/OK достаточно, что сервис доступен: публичные видео
+        скачиваются и без входа.
+        """
         try:
+            sources = {ytdlp_runner.source_of(c.url) for c in self.cards}
+            sources.discard("")
+            if not sources:
+                sources = {"youtube"}
+
             found = browsers.detect_browsers(check_login=True)
-            with_login = browsers.browsers_with_login(found)
             if not found:
                 self.post(self._apply_auth_instruction,
                           "Браузер не найден. Установите Firefox — он надёжнее.",
                           [])
                 return
-            if not with_login:
-                self.post(self._apply_auth_instruction,
-                          "Вход в YouTube не найден ни в одном браузере.",
-                          [b.label for b in found])
-                return
-            for info in with_login:
-                profile = info.best_profile()
-                if not profile:
-                    continue
-                runner = ytdlp_runner.YtdlpRunner(
-                    browser=browsers.ytdlp_browser_arg(profile)
+            with_login = browsers.browsers_with_login(found) or found
+
+            for src in sorted(sources):
+                test_url = ytdlp_runner.TEST_URLS.get(
+                    src, ytdlp_runner.TEST_URL
                 )
-                check = runner.check_auth()
-                if check.ok:
-                    self.post(self._apply_login_result, True,
-                              f"{info.label}: {check.message}", info.label)
-                    return
-                self.log(f"{info.label}: {check.message}", "warn")
-            self.post(self._apply_auth_instruction,
-                      "Не удалось подтвердить вход.", [i.label for i in with_login])
+                label = SRC_LABELS.get(src, src)
+                ok_label = ""
+                for info in with_login:
+                    profile = info.best_profile()
+                    if not profile:
+                        continue
+                    runner = ytdlp_runner.YtdlpRunner(
+                        browser=browsers.ytdlp_browser_arg(profile)
+                    )
+                    check = runner.check_auth(url=test_url)
+                    if check.ok:
+                        ok_label = f"{label}: {info.label} — {check.message}"
+                        self.log(ok_label, "ok")
+                        break
+                    self.log(f"{label} / {info.label}: {check.message}", "warn")
+
+                if not ok_label:
+                    if src == "youtube":
+                        # YouTube без входа не работает — просим войти
+                        self.post(self._apply_auth_instruction,
+                                  f"{label}: вход не подтверждён.",
+                                  [b.label for b in found])
+                    else:
+                        # VK/OK: без входа доступны публичные видео
+                        self.log(
+                            f"{label}: вход не подтверждён — публичные видео "
+                            f"скачиваются без него, приватные недоступны", "warn"
+                        )
+
+            self.post(self._apply_auth_ok)
         except Exception as exc:  # noqa: BLE001
             print(f"[auth] check failed: {exc!r}", flush=True)
+
+    async def _apply_auth_ok(self) -> None:
+        """Отмечает статус как проверенный, если он ещё нейтральный."""
+        if self.auth_status.color == ft.Colors.ON_SURFACE_VARIANT:
+            self.auth_status.value = "Вход проверен"
+            self.auth_status.color = ft.Colors.GREEN_600
+        self.safe_update(self.auth_status)
 
     async def _apply_login_result(self, ok: bool, message: str, browser_label) -> None:
         """Успешная проверка входа: зелёный статус + сохранение браузера."""
