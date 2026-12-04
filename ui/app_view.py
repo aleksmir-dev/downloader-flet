@@ -26,7 +26,7 @@ import flet as ft
 
 from core import browsers, errors, jobs, paths, state, ytdlp_runner
 
-APP_TITLE = "Video Downloader — YouTube • OK"
+APP_TITLE = "Video Downloader — YouTube • OK • VK"
 QUALITY_CHOICES = {
     "Лучшее": "best",
     "До 1080p": "1080",
@@ -395,7 +395,7 @@ class App:
         self.urls_field = ft.TextField(
             hint_text=(
                 "Вставьте ссылки — по одной на строку. "
-                "Поддерживаются YouTube и OK (Одноклассники)."
+                "Поддерживаются YouTube, OK и VK."
             ),
             multiline=True,
             min_lines=6,
@@ -444,7 +444,8 @@ class App:
                             color=ft.Colors.with_opacity(0.5, ft.Colors.ON_SURFACE_VARIANT)),
                     ft.Text(
                         "Источники: YouTube (youtu.be, youtube.com), "
-                        "OK (ok.ru/video/…). Для YouTube нужен вход в браузере.",
+                        "OK (ok.ru/video/…), VK (vk.com/video…, vkvideo.ru). "
+                        "Для YouTube нужен вход в браузере.",
                         size=12, color=ft.Colors.ON_SURFACE_VARIANT,
                     ),
                 ],

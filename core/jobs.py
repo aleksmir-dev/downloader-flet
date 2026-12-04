@@ -121,8 +121,34 @@ def _ok_id(url: str) -> str:
     return m.group(1) if m else ""
 
 
+# --- VK (ВКонтакте) ---------------------------------------------------- #
+_VK_ID_RE = re.compile(
+    r"(?:vk\.com|vkvideo\.ru|vk\.ru)/"
+    r"[^/?#]*?(?:(?:video|clip|wall|video_ext)\.php\?.*?)?-?(\d+_\d+)"
+)
+_VK_EXT_RE = re.compile(r"(?:vk\.com|vkvideo\.ru|vk\.ru)/video_ext\.php\?(.+)")
+_VK_OID_RE = re.compile(r"oid=-?(\d+)")
+_VK_VID_RE = re.compile(r"(?:^|&)id=(\d+)")
+
+
+def _vk_id(url: str) -> str:
+    """Достаёт id видео VK вида '123456789_456239017' ('' если не VK)."""
+    text = url or ""
+    m = _VK_ID_RE.search(text)
+    if m:
+        return m.group(1)
+    # video_ext.php?oid=-123&id=456  →  "123_456"
+    ext = _VK_EXT_RE.search(text)
+    if ext:
+        oid = _VK_OID_RE.search(ext.group(1))
+        vid = _VK_VID_RE.search(ext.group(1))
+        if oid and vid:
+            return f"{oid.group(1)}_{vid.group(1)}"
+    return ""
+
+
 def _video_key(url: str) -> str:
-    """Универсальный ключ видео для архива: YouTube, ok.ru или ''.
+    """Универсальный ключ видео для архива: YouTube, ok.ru, VK или ''.
 
     Для YouTube возвращает ровно то же, что и раньше (_youtube_id),
     поэтому существующее поведение не меняется.
@@ -130,7 +156,10 @@ def _video_key(url: str) -> str:
     key = _youtube_id(url)
     if key:
         return key
-    return _ok_id(url)
+    key = _ok_id(url)
+    if key:
+        return key
+    return _vk_id(url)
 
 
 def _is_youtube(url: str) -> bool:
@@ -141,6 +170,11 @@ def _is_youtube(url: str) -> bool:
 def _is_ok(url: str) -> bool:
     low = (url or "").lower()
     return "ok.ru" in low or "odnoklassniki.ru" in low
+
+
+def _is_vk(url: str) -> bool:
+    low = (url or "").lower()
+    return "vk.com" in low or "vkvideo.ru" in low or "vk.ru" in low
 
 
 def safe_filename(name: str) -> str:
