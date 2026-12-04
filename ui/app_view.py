@@ -26,7 +26,7 @@ import flet as ft
 
 from core import browsers, errors, jobs, paths, state, ytdlp_runner
 
-APP_TITLE = "YouTube Downloader"
+APP_TITLE = "Video Downloader — YouTube • OK"
 QUALITY_CHOICES = {
     "Лучшее": "best",
     "До 1080p": "1080",
@@ -393,7 +393,10 @@ class App:
         # (по умолчанию max_lines = 1, что и обрезало поле до одной строки).
         # Высоту задаём числом строк, а не height/expand.
         self.urls_field = ft.TextField(
-            hint_text="Вставьте ссылки — по одной на строку. Можно с #комментарием.",
+            hint_text=(
+                "Вставьте ссылки — по одной на строку. "
+                "Поддерживаются YouTube и OK (Одноклассники)."
+            ),
             multiline=True,
             min_lines=6,
             max_lines=6,
@@ -431,7 +434,24 @@ class App:
             spacing=10,
             vertical_alignment=ft.CrossAxisAlignment.START,
         )
-        urls_card = self._card(urls_row)
+        urls_card = self._card(
+            urls_row,
+            # подсказка о поддерживаемых источниках
+            ft.Row(
+                [
+                    ft.Container(width=114),
+                    ft.Icon(ft.Icons.INFO_OUTLINE, size=14,
+                            color=ft.Colors.with_opacity(0.5, ft.Colors.ON_SURFACE_VARIANT)),
+                    ft.Text(
+                        "Источники: YouTube (youtu.be, youtube.com), "
+                        "OK (ok.ru/video/…). Для YouTube нужен вход в браузере.",
+                        size=12, color=ft.Colors.ON_SURFACE_VARIANT,
+                    ),
+                ],
+                spacing=6,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+        )
 
         # ------------------------------------------------------------ #
         #  ОЧЕРЕДЬ: caption слева, список растягивается
@@ -984,8 +1004,10 @@ class App:
 
                 self._set_card(card, "working", f"Анализ… ({idx} из {total})")
 
-                # Перебор источников cookie: при ошибке авторизации
-                # переходим к следующему (браузер → другой браузер → файл).
+                # Перебор источников cookie нужен только для YouTube:
+                # у ok.ru cookie других браузеров не помогут.
+                youtube_url = "youtube.com" in card.url or "youtu.be" in card.url
+
                 result = None
                 while True:
                     src = sources[src_index] if src_index < len(sources) else None
@@ -999,7 +1021,8 @@ class App:
                     if result.ok:
                         break
                     info = errors.classify(result.error or "")
-                    if not info.retry_with_cookie or src_index + 1 >= len(sources):
+                    if (not youtube_url or not info.retry_with_cookie
+                            or src_index + 1 >= len(sources)):
                         break
                     src_index += 1
                     nxt = sources[src_index]

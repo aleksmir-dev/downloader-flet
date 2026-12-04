@@ -107,6 +107,42 @@ def _youtube_id(url: str) -> str:
     return m.group(1) if m else ""
 
 
+# --- OK (Одноклассники) ------------------------------------------------ #
+_OK_ID_RE = re.compile(
+    r"(?:ok\.ru|odnoklassniki\.ru)/(?:video|live|webcam)/.*?(\d{6,})"
+)
+_OK_EXT_ID_RE = re.compile(r"(?:ok\.ru|odnoklassniki\.ru)/videoext/[^/]*?(\d{6,})")
+
+
+def _ok_id(url: str) -> str:
+    """Достаёт числовой id видео ok.ru ('' если ссылка не с ok.ru)."""
+    text = url or ""
+    m = _OK_ID_RE.search(text) or _OK_EXT_ID_RE.search(text)
+    return m.group(1) if m else ""
+
+
+def _video_key(url: str) -> str:
+    """Универсальный ключ видео для архива: YouTube, ok.ru или ''.
+
+    Для YouTube возвращает ровно то же, что и раньше (_youtube_id),
+    поэтому существующее поведение не меняется.
+    """
+    key = _youtube_id(url)
+    if key:
+        return key
+    return _ok_id(url)
+
+
+def _is_youtube(url: str) -> bool:
+    low = (url or "").lower()
+    return "youtube.com" in low or "youtu.be" in low
+
+
+def _is_ok(url: str) -> bool:
+    low = (url or "").lower()
+    return "ok.ru" in low or "odnoklassniki.ru" in low
+
+
 def safe_filename(name: str) -> str:
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name or "video")
     name = re.sub(r"\s+", " ", name).strip(" .")
@@ -294,7 +330,8 @@ class Downloader:
 
         # Уже скачано? Проверяем ДО анализа и любых запросов: иначе при
         # сбое прямой склейки код уходил в ручной путь и качал заново.
-        video_key = _youtube_id(url)
+        # _video_key для YouTube возвращает прежний id, для ok.ru — числовой.
+        video_key = _video_key(url)
         if video_key and self._in_archive(video_key):
             self.on_log("Видео уже скачано ранее — пропускаю")
             existing = self._find_existing_by_id(video_key)
