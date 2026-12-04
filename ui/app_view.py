@@ -546,7 +546,11 @@ class App:
                 ft.TextButton("Копировать", icon=ft.Icons.COPY, height=h,
                               on_click=self.on_copy_log,
                               style=self._btn_style,
-                              tooltip="Скопировать текст журнала в буфер обмена"),
+                              tooltip="Скопировать весь журнал в буфер обмена"),
+                ft.TextButton("Копировать 10", icon=ft.Icons.CONTENT_COPY, height=h,
+                              on_click=lambda e: self.on_copy_log(e, lines=10),
+                              style=self._btn_style,
+                              tooltip="Скопировать последние 10 строк"),
                 self.save_failed_btn,
                 ft.Container(expand=True),
             ],
@@ -799,13 +803,18 @@ class App:
         with self._log_lock:
             return "\n".join(self._log_lines)
 
-    async def on_copy_log(self, e) -> None:
+    async def on_copy_log(self, e, lines: int | None = None) -> None:
         """Копирует журнал в буфер обмена.
+
+        ``lines`` — скопировать только последние N строк (удобно, когда
+        нужен фрагмент, а всё выделять мышью неудобно).
 
         Основной путь — сервис ``ft.Clipboard``; если клиент его не поддерживает,
         на Windows используем PowerShell Set-Clipboard.
         """
         text = self._log_text()
+        if lines:
+            text = chr(10).join(text.splitlines()[-lines:])
         if not text.strip():
             self.log("Журнал пуст — копировать нечего", "warn")
             return
@@ -823,7 +832,8 @@ class App:
         if not copied and sys.platform == "win32":
             copied = _copy_via_powershell(text)
         if copied:
-            self.log(f"Журнал скопирован в буфер ({len(text)} символов)", "ok")
+            what = f"последние {lines} строк" if lines else "журнал"
+            self.log(f"Скопировано в буфер: {what} ({len(text)} символов)", "ok")
         else:
             self.log("Не удалось скопировать журнал в буфер обмена", "error")
 

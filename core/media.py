@@ -44,10 +44,15 @@ class AudioFormat:
     ext: str = ""
     filesize: int = 0
     codec: str = ""
+    language: str = ""        # "ru", "en-US", ...
+    is_original: bool = False  # помечено yt-dlp как original / default
 
     @property
     def label(self) -> str:
-        return f"{int(self.abr) if self.abr else '?'} kbps ({self.ext})"
+        base = f"{int(self.abr) if self.abr else '?'} kbps ({self.ext})"
+        if self.language:
+            base += f" [{self.language}]"
+        return base
 
 
 @dataclass
@@ -124,12 +129,18 @@ def analyze(info: dict, url: str = "") -> VideoInfo:
             if not abr:
                 continue
             prio = AUDIO_FORMAT_PRIORITY.index(fid) if fid in AUDIO_FORMAT_PRIORITY else 999
+            lang = str(fmt.get("language") or "").lower()
+            # yt-dlp помечает оригинальную дорожку полем format_note
+            note = str(fmt.get("format_note") or "").lower()
+            is_original = "original" in note or "default" in note
             audios.append((prio, AudioFormat(
                 format_id=fid,
                 abr=abr,
                 ext=fmt.get("ext") or "",
                 filesize=_size(fmt),
                 codec=str(acodec),
+                language=lang,
+                is_original=is_original,
             )))
         elif has_video and has_audio and height >= 360:
             combined.append(VideoFormat(
@@ -142,7 +153,17 @@ def analyze(info: dict, url: str = "") -> VideoInfo:
             ))
 
     videos.sort(key=lambda t: (t[0], -t[1].height))
-    audios.sort(key=lambda t: (t[0], -t[1].abr))
+
+    def _audio_lang_rank(af: AudioFormat) -> int:
+        """0 — русский, 1 — оригинальная дорожка, 2 — прочие."""
+        if af.language.startswith("ru"):
+            return 0
+        if af.is_original:
+            return 1
+        return 2
+
+    # Сначала язык (русский важнее), потом качество: битрейт, затем приоритет
+    audios.sort(key=lambda t: (_audio_lang_rank(t[1]), -t[1].abr, t[0]))
     combined.sort(key=lambda f: (-f.height, -f.fps))
 
     # Без дублей высоты: достаточно лучшего варианта на каждое разрешение.
