@@ -293,21 +293,33 @@ class Downloader:
     # ------------------------------------------------------------------ #
     def _pick_formats(self, vi: media.VideoInfo) -> tuple[str | None, str | None, str]:
         """Возвращает (video_id, audio_id, описание выбора)."""
-        videos = vi.video_formats
+        combined = vi.combined_formats
         if self.preferred_quality != "best":
             limit = int(self.preferred_quality)
-            videos = [f for f in videos if f.height <= limit] or videos
+            combined = [f for f in combined if f.height <= limit] or combined
 
-        video = videos[0] if videos else None
-        audio = vi.best_audio
-
-        if video and audio:
+        # Если есть только раздельные поток + аудио (YouTube) — склеиваем их.
+        # Если есть цельные файлы (OK/VK/HLS) — берём готовый, ничего не склеивая:
+        # иначе format_id вроде "133" не существует у этого источника.
+        if vi.video_formats and vi.audio_formats:
+            videos = vi.video_formats
+            if self.preferred_quality != "best":
+                videos = [f for f in videos if f.height <= limit] or videos
+            video = videos[0]
+            audio = vi.best_audio
             return video.format_id, audio.format_id, f"{video.label} + {audio.label}"
-        if video and not audio and vi.combined_formats:
-            return video.format_id, None, video.label
-        if not video and vi.combined_formats:
-            best = vi.combined_formats[0]
+
+        if combined:
+            best = combined[0]
             return best.format_id, None, best.label
+
+        if vi.video_formats:
+            videos = vi.video_formats
+            if self.preferred_quality != "best":
+                videos = [f for f in videos if f.height <= limit] or videos
+            if videos:
+                return videos[0].format_id, None, videos[0].label
+
         return None, None, ""
 
     # ------------------------------------------------------------------ #

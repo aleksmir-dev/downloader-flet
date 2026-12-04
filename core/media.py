@@ -102,11 +102,20 @@ def analyze(info: dict, url: str = "") -> VideoInfo:
 
     for fmt in info.get("formats") or []:
         fid = str(fmt.get("format_id") or "")
-        vcodec = fmt.get("vcodec") or "none"
-        acodec = fmt.get("acodec") or "none"
-        has_video = vcodec != "none"
-        has_audio = acodec != "none"
+        # В JSON кодек может быть None (OK отдаёт так) — это НЕ "none"
+        raw_v = fmt.get("vcodec")
+        raw_a = fmt.get("acodec")
+        vcodec = str(raw_v) if raw_v is not None else ""
+        acodec = str(raw_a) if raw_a is not None else ""
         height = int(fmt.get("height") or 0)
+
+        has_video = bool(vcodec) and vcodec != "none"
+        has_audio = bool(acodec) and acodec != "none"
+        # Кодек неизвестен (None/""): OK и подобные отдают готовый mp4/HLS,
+        # в котором уже есть и видео, и звук — считаем такой формат цельным.
+        codec_unknown = not vcodec and not acodec
+        if codec_unknown:
+            has_video = has_audio = True
 
         if fmt.get("ext") in ("mhtml", "none") or not (has_video or has_audio):
             continue
@@ -142,7 +151,9 @@ def analyze(info: dict, url: str = "") -> VideoInfo:
                 language=lang,
                 is_original=is_original,
             )))
-        elif has_video and has_audio and height >= 360:
+        elif has_video and has_audio and (height >= 360 or codec_unknown):
+            # Цельный поток: либо нормальное разрешение, либо кодек неизвестен
+            # (OK/HLS — разрешение может отсутствовать или быть < 360)
             combined.append(VideoFormat(
                 format_id=fid,
                 height=height,

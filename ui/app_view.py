@@ -302,13 +302,6 @@ class App:
         # ------------------------------------------------------------ #
         #  Верхняя панель
         # ------------------------------------------------------------ #
-        self.tools_text = ft.Text("", size=13, selectable=True,
-                                  color=ft.Colors.ON_SURFACE_VARIANT)
-        self.update_btn = ft.OutlinedButton(
-            "Обновить yt-dlp", icon=ft.Icons.SYSTEM_UPDATE, height=h,
-            on_click=self.on_update_ytdlp,
-            style=self._btn_style,
-        )
         header = ft.Container(
             content=ft.Row(
                 [
@@ -316,8 +309,6 @@ class App:
                             color=ft.Colors.BLUE_500, size=24),
                     ft.Text(APP_TITLE, size=17, weight=ft.FontWeight.W_600),
                     ft.Container(expand=True),
-                    self.tools_text,
-                    self.update_btn,
                 ],
                 spacing=10,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -871,18 +862,13 @@ class App:
     #  Инструменты / статус
     # ------------------------------------------------------------------ #
     def refresh_tools(self) -> None:
-        """Показывает наличие инструментов, затем (в фоне) их версии."""
-        exe = paths.find_ytdlp()
-        ff = paths.find_ffmpeg()
-        fp = paths.find_ffprobe()
-        self.tools_text.value = (
-            f"yt-dlp: {exe.name if exe else 'не найден'}   ·   "
-            f"ffmpeg: {'есть' if ff else 'НЕТ'}   ·   ffprobe: {'есть' if fp else 'НЕТ'}"
-        )
-        self.tools_text.color = ft.Colors.GREEN_600 if (exe and ff) else ft.Colors.RED_400
-        self.safe_update(self.tools_text)
+        """Проверяет инструменты в фоне; при проблеме — чинит автоматически.
 
+        В интерфейсе версии не показываются: пользователю достаточно того,
+        что программа работает. Диагностика пишется в журнал.
+        """
         def work():
+            exe = paths.find_ytdlp()
             version = ytdlp_runner.ytdlp_version(timeout=15) if exe else ""
             if not version:
                 # рабочего yt-dlp нет (после установки встроенный может быть
@@ -894,18 +880,11 @@ class App:
                     version = ytdlp_runner.ytdlp_version(timeout=15)
                 else:
                     self.log(message, "error")
-            self.post(self._apply_tools_version, version, bool(version and ff))
+            if not paths.find_ffmpeg():
+                self.log("ffmpeg не найден — склейка видео и звука будет недоступна",
+                         "error")
 
         threading.Thread(target=work, daemon=True).start()
-
-    async def _apply_tools_version(self, version: str, healthy: bool) -> None:
-        self.tools_text.value = (
-            f"yt-dlp: {version or 'не найден'}   ·   "
-            f"ffmpeg: {'есть' if paths.find_ffmpeg() else 'НЕТ'}   ·   "
-            f"ffprobe: {'есть' if paths.find_ffprobe() else 'НЕТ'}"
-        )
-        self.tools_text.color = ft.Colors.GREEN_600 if healthy else ft.Colors.RED_400
-        self.safe_update(self.tools_text)
 
     # ------------------------------------------------------------------ #
     #  Обработчики: папка / качество
@@ -951,6 +930,24 @@ class App:
         self._toggle_queue_empty()
         self._save_queue()
         self.safe_update(self.jobs_list, self.urls_field, self.queue_empty)
+        # в очереди появились новые источники (OK, VK, YouTube) — проверяем
+        # вход для каждого, иначе куки для OK/VK никто не проверит
+        if added:
+            self._check_auth_quietly_async()
+
+    def _check_auth_quietly_async(self) -> None:
+        """Запускает проверку входа в фоне (не блокирует интерфейс)."""
+        if getattr(self, "_auth_checking", False):
+            return
+        self._auth_checking = True
+
+        def work():
+            try:
+                self._check_auth_quietly()
+            finally:
+                self._auth_checking = False
+
+        threading.Thread(target=work, daemon=True).start()
 
     def on_remove_card(self, card: JobCard) -> None:
         if card in self.cards:
@@ -1294,27 +1291,6 @@ class App:
                 self.log(f"Восстановлено: {res.output}", "ok")
             else:
                 self.log(f"Не удалось восстановить: {temp} ({res.error})", "warn")
-
-    async def on_update_ytdlp(self, e) -> None:
-        if getattr(self, "_updating", False):
-            return
-        self._updating = True
-        self.update_btn.disabled = True
-        self.safe_update(self.update_btn)
-        self.log("Обновляю yt-dlp…")
-
-        def work():
-            success, message = ytdlp_runner.update_ytdlp(lambda m: self.log(m))
-            self.log(message, "ok" if success else "error")
-            self._updating = False
-            self.post(self._after_update)
-
-        threading.Thread(target=work, daemon=True).start()
-
-    async def _after_update(self) -> None:
-        self.update_btn.disabled = False
-        self.refresh_tools()
-        self.safe_update(self.update_btn)
 
 
 def main(page: ft.Page) -> None:
