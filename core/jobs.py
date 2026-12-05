@@ -147,19 +147,48 @@ def _vk_id(url: str) -> str:
     return ""
 
 
+# --- RuTube ------------------------------------------------------------ #
+_RUTUBE_ID_RE = re.compile(r"rutube\.ru/(?:video|play/embed)/(?:private/)?([0-9a-f]{32})")
+
+
+def _rutube_id(url: str) -> str:
+    """32-символьный hex-id видео RuTube ('' если ссылка не с RuTube)."""
+    m = _RUTUBE_ID_RE.search(url or "")
+    return m.group(1) if m else ""
+
+
+# --- mail.ru (Видео@Mail.Ru) ------------------------------------------- #
+# Работают только «старые» формы ссылок:
+#   my.mail.ru/mail/<ник>/video/_myvideo/502.html
+#   my.mail.ru/corp/<ник>/video/<название>/1263.html
+#   my.mail.ru/video/top#video=/mail/<ник>/75/76
+_MAILRU_ID_RE = re.compile(
+    r"my\.mail\.ru/(?:m/)?[^\s#?]+/(?:video/)?[^\s#?]*?/(\d+)(?:\.html)?(?:[#?]|$)"
+)
+_MAILRU_HASH_RE = re.compile(r"my\.mail\.ru/video/.*#video=/?(?:[^/]+/){3}(\d+)")
+
+
+def _mailru_id(url: str) -> str:
+    """id видео mail.ru ('' если ссылка не с my.mail.ru)."""
+    text = url or ""
+    m = _MAILRU_HASH_RE.search(text)
+    if m:
+        return m.group(1)
+    m = _MAILRU_ID_RE.search(text)
+    return m.group(1) if m else ""
+
+
 def _video_key(url: str) -> str:
-    """Универсальный ключ видео для архива: YouTube, ok.ru, VK или ''.
+    """Универсальный ключ видео для архива: YouTube, OK, VK, RuTube, mail.ru.
 
     Для YouTube возвращает ровно то же, что и раньше (_youtube_id),
     поэтому существующее поведение не меняется.
     """
-    key = _youtube_id(url)
-    if key:
-        return key
-    key = _ok_id(url)
-    if key:
-        return key
-    return _vk_id(url)
+    for extract in (_youtube_id, _ok_id, _vk_id, _rutube_id, _mailru_id):
+        key = extract(url)
+        if key:
+            return key
+    return ""
 
 
 def _is_youtube(url: str) -> bool:
@@ -175,6 +204,14 @@ def _is_ok(url: str) -> bool:
 def _is_vk(url: str) -> bool:
     low = (url or "").lower()
     return "vk.com" in low or "vkvideo.ru" in low or "vk.ru" in low
+
+
+def _is_rutube(url: str) -> bool:
+    return "rutube.ru" in (url or "").lower()
+
+
+def _is_mailru(url: str) -> bool:
+    return "my.mail.ru" in (url or "").lower()
 
 
 def safe_filename(name: str) -> str:
@@ -395,10 +432,13 @@ class Downloader:
             return JobResult(False, url, title=title, error="не найден подходящий формат")
         self.on_log(f"Выбрано: {desc}")
 
-        # 1) Быстрый путь: видео+аудио одним вызовом yt-dlp (он сам склеит).
-        if video_id and audio_id:
+        # 1) Быстрый путь: одним вызовом yt-dlp.
+        #    - видео+аудио (YouTube): склеит сам;
+        #    - цельный поток (OK/VK/RuTube/HLS): audio_id is None, качаем как есть —
+        #      уходить в ручной путь с YouTube-fallback-format_id нельзя.
+        if video_id:
             self.on_stage(f"Скачивание {desc}")
-            selector = f"{video_id}+{audio_id}"
+            selector = f"{video_id}+{audio_id}" if audio_id else video_id
             result = self.runner.download(
                 url,
                 self.out_dir,

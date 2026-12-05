@@ -26,10 +26,11 @@ import flet as ft
 
 from core import browsers, errors, jobs, paths, state, ytdlp_runner
 
-APP_TITLE = "Video Downloader — YouTube • OK • VK"
+APP_TITLE = "Video Downloader — YouTube • OK • VK • RuTube • Mail.ru"
 
 # Человекочитаемые названия источников (ключи — из ytdlp_runner.source_of)
-SRC_LABELS = {"youtube": "YouTube", "vk": "VK", "ok": "OK"}
+SRC_LABELS = {"youtube": "YouTube", "vk": "VK", "ok": "OK",
+              "rutube": "RuTube", "mailru": "Mail.ru"}
 QUALITY_CHOICES = {
     "Лучшее": "best",
     "До 1080p": "1080",
@@ -391,7 +392,7 @@ class App:
         self.urls_field = ft.TextField(
             hint_text=(
                 "Вставьте ссылки — по одной на строку. "
-                "Поддерживаются YouTube, OK и VK."
+                "Поддерживаются YouTube, OK, VK, RuTube и Mail.ru."
             ),
             multiline=True,
             min_lines=6,
@@ -440,7 +441,9 @@ class App:
                             color=ft.Colors.with_opacity(0.5, ft.Colors.ON_SURFACE_VARIANT)),
                     ft.Text(
                         "Источники: YouTube (youtu.be, youtube.com), "
-                        "OK (ok.ru/video/…), VK (vk.com/video…, vkvideo.ru). "
+                        "OK (ok.ru/video/…), VK (vk.com/video…, vkvideo.ru), "
+                        "RuTube (rutube.ru/video/…), "
+                        "Mail.ru (my.mail.ru/…/<номер>.html). "
                         "Для YouTube нужен вход в браузере.",
                         size=12, color=ft.Colors.ON_SURFACE_VARIANT,
                     ),

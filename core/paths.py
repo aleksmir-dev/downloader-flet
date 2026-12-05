@@ -24,7 +24,7 @@ APP_NAME = "YouTubeDownloaderFlet"
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 
 # Версия берётся из pyproject.toml, чтобы не держать её в двух местах
-APP_VERSION_FALLBACK = "1.9.2"
+APP_VERSION_FALLBACK = "1.10.0"
 
 
 def app_version() -> str:

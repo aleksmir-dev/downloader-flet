@@ -93,11 +93,13 @@ TEST_URLS: dict[str, str] = {
     "youtube": TEST_URL,
     "vk": "https://vk.com/video-220754053_456239090",
     "ok": "https://ok.ru/video/1122334455",
+    "rutube": "https://rutube.ru/video/d5830d5fe5c173a5887790fb70ee96f8/",
+    "mailru": "http://my.mail.ru/corp/hitech/video/news_hi-tech_mail_ru/1263.html",
 }
 
 
 def source_of(url: str) -> str:
-    """Определяет источник ссылки: youtube | vk | ok | ''."""
+    """Определяет источник ссылки: youtube | vk | ok | rutube | mailru | ''."""
     low = (url or "").lower()
     if "youtube.com" in low or "youtu.be" in low:
         return "youtube"
@@ -105,6 +107,10 @@ def source_of(url: str) -> str:
         return "vk"
     if "ok.ru" in low or "odnoklassniki.ru" in low:
         return "ok"
+    if "rutube.ru" in low:
+        return "rutube"
+    if "my.mail.ru" in low:
+        return "mailru"
     return ""
 
 
