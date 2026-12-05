@@ -975,45 +975,70 @@ class App:
     #  Обработчики: запуск / остановка
     # ------------------------------------------------------------------ #
     def on_start(self, e) -> None:
+        """Запускает очередь.
+
+        ВАЖНО: сначала переводим кнопки в «нажатое» состояние и отправляем
+        это клиенту, и только потом делаем тяжёлую работу (проверка yt-dlp,
+        разбор temp, детект браузеров) в фоновом потоке. Иначе интерфейс
+        замирает на несколько секунд и кажется, что кнопка не нажалась.
+        """
         if self.worker and self.worker.is_alive():
             return
         pending = [c for c in self.cards if c.status_text.value != "Готово"]
         if not pending:
             self.log("Сначала добавь ссылки в список", "warn")
             return
-        if not paths.find_ytdlp() or not ytdlp_runner.ytdlp_version(timeout=15):
-            self.log("yt-dlp не работает. Скачиваю свежую версию…", "warn")
-            ok, message = ytdlp_runner.update_ytdlp(lambda m: self.log(m))
-            self.log(message, "ok" if ok else "error")
-            if not ok:
-                return
 
-        out_dir = Path(self.dir_field.value or paths.default_downloads_dir())
-
-        # уже скачанное пропускаем всегда (зачем качать повторно)
-        archive = paths.data_dir() / "downloaded.txt"
-
-        # источники cookie: только браузеры (файл cookies.txt убран из-за
-        # риска утечки — это фактически пароль от Google-аккаунта)
-        sources = jobs.build_cookie_sources(log=self.log)
-        if not sources:
-            self.log("Cookie не найдены — откройте браузер и войдите в YouTube", "warn")
-
-        # перед стартом всегда чиним оставшиеся temp-файлы от прошлых сбоев
-        self._recover_temp_before_start(out_dir)
-
+        # 1) Сразу визуальная реакция: старт неактивен, стоп доступен
         self.stop_requested.clear()
         self.start_btn.disabled = True
         self.stop_btn.disabled = False
         self.safe_update(self.start_btn, self.stop_btn)
 
-        quality = QUALITY_CHOICES.get(self.quality_dd.value or "Лучшее", "best")
-        self.worker = threading.Thread(
-            target=self._worker_main,
-            args=(pending, out_dir, sources, quality, archive),
-            daemon=True,
-        )
-        self.worker.start()
+        out_dir = Path(self.dir_field.value or paths.default_downloads_dir())
+
+        # 2) Всё остальное — в фоне, интерфейс не блокируется
+        def prepare() -> None:
+            try:
+                if not paths.find_ytdlp() or not ytdlp_runner.ytdlp_version(timeout=15):
+                    self.log("yt-dlp не работает. Скачиваю свежую версию…", "warn")
+                    ok, message = ytdlp_runner.update_ytdlp(lambda m: self.log(m))
+                    self.log(message, "ok" if ok else "error")
+                    if not ok:
+                        self.post(self._start_aborted)
+                        return
+
+                # уже скачанное пропускаем всегда (зачем качать повторно)
+                archive = paths.data_dir() / "downloaded.txt"
+
+                # источники cookie: только браузеры (файл cookies.txt убран из-за
+                # риска утечки — это фактически пароль от Google-аккаунта)
+                sources = jobs.build_cookie_sources(log=self.log)
+                if not sources:
+                    self.log("Cookie не найдены — откройте браузер и войдите в YouTube",
+                             "warn")
+
+                # перед стартом всегда чиним оставшиеся temp-файлы от прошлых сбоев
+                self._recover_temp_before_start(out_dir)
+
+                quality = QUALITY_CHOICES.get(self.quality_dd.value or "Лучшее", "best")
+                self.worker = threading.Thread(
+                    target=self._worker_main,
+                    args=(pending, out_dir, sources, quality, archive),
+                    daemon=True,
+                )
+                self.worker.start()
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"Не удалось запустить очередь: {exc}", "error")
+                self.post(self._start_aborted)
+
+        threading.Thread(target=prepare, daemon=True).start()
+
+    async def _start_aborted(self) -> None:
+        """Возвращает кнопки в исходное состояние, если старт не удался."""
+        self.start_btn.disabled = False
+        self.stop_btn.disabled = True
+        self.safe_update(self.start_btn, self.stop_btn)
 
     def on_stop(self, e) -> None:
         self.stop_requested.set()
