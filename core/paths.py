@@ -23,6 +23,26 @@ APP_NAME = "YouTubeDownloaderFlet"
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 
+# Версия берётся из pyproject.toml, чтобы не держать её в двух местах
+APP_VERSION_FALLBACK = "1.9.2"
+
+
+def app_version() -> str:
+    """Версия программы из pyproject.toml (в собранном виде — зашитая)."""
+    try:
+        text = (PROJECT_DIR / "pyproject.toml").read_text(encoding="utf-8")
+    except OSError:
+        return APP_VERSION_FALLBACK
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("version"):
+            _, _, value = line.partition("=")
+            value = value.strip().strip('"').strip("'")
+            if value:
+                return value
+    return APP_VERSION_FALLBACK
+
+
 
 # --------------------------------------------------------------------------- #
 #  Каталоги

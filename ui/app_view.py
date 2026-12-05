@@ -270,7 +270,7 @@ class App:
 
     def _build_ui(self) -> None:
         page = self.page
-        page.title = APP_TITLE
+        page.title = f"{APP_TITLE} {paths.app_version()}"
         page.theme = ft.Theme(
             color_scheme_seed=ft.Colors.BLUE,
             use_material3=True,
@@ -308,6 +308,8 @@ class App:
                     ft.Icon(ft.Icons.MOVIE_CREATION_OUTLINED,
                             color=ft.Colors.BLUE_500, size=24),
                     ft.Text(APP_TITLE, size=17, weight=ft.FontWeight.W_600),
+                    ft.Text(f"v{paths.app_version()}", size=12,
+                            color=ft.Colors.with_opacity(0.5, ft.Colors.ON_SURFACE_VARIANT)),
                     ft.Container(expand=True),
                 ],
                 spacing=10,
