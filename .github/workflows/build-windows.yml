@@ -73,11 +73,16 @@ jobs:
           PYTHONUTF8: "1"
           PYTHONIOENCODING: "utf-8"
         run: |
+          # Версия попадает в свойства exe (File version / Product version)
+          $ver = "${{ github.event.inputs.version || github.ref_name }}"
+          if ($ver -match '^v?\d+\.\d+') { $ver = $ver.TrimStart('v') } else { $ver = "0.0.0" }
+          Write-Host "Версия сборки: $ver"
           # Точка входа консольного скрипта flet — flet.cli:main.
           # (python -m flet не работает: у пакета нет __main__)
           python -c "from flet.cli import main; main()" build windows --verbose --yes `
             --no-rich-output `
             --exclude "installer" `
+            --build-version $ver `
             --project "video-downloader"
 
       - name: Prepare portable package
